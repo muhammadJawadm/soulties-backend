@@ -7,16 +7,18 @@ import {
   getAuthAdminProfile,
   updateAdmin,
 } from "../controllers/admin.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Protected routes
-router.get("/", authenticate, getAllAdmins);
-router.get("/me", authenticate, getAuthAdminProfile);
-router.post("/", authenticate, createAdmin);
-router.patch("/:id", authenticate, updateAdmin);
-router.delete("/:id", authenticate, deleteAdmin);
-router.post("/me/change-password", authenticate, changeAdminPassword);
+// Any signed-in admin
+router.get("/me", authenticateAdmin(ROLES.ANY), getAuthAdminProfile);
+router.post("/me/change-password", authenticateAdmin(ROLES.ANY), changeAdminPassword);
+
+// Admin management: ADMIN role only
+router.get("/", authenticateAdmin(ROLES.SUPER), getAllAdmins);
+router.post("/", authenticateAdmin(ROLES.SUPER), createAdmin);
+router.patch("/:id", authenticateAdmin(ROLES.SUPER), updateAdmin);
+router.delete("/:id", authenticateAdmin(ROLES.SUPER), deleteAdmin);
 
 export default router;

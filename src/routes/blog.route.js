@@ -3,20 +3,25 @@ import {
   getAllBlogs,
   getBlogBySlug,
   createBlog,
+  updateBlog,
   deleteBlog,
   deleteAllBlogs,
+  getAllBlogsAdmin,
 } from "../controllers/blog.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
+// Public: published posts only
 router.get("/", getAllBlogs);
-router.get("/:slug", getBlogBySlug);
 
-// Protected
-router.post("/", authenticate, createBlog);
-router.delete("/:id", authenticate, deleteBlog);
-router.delete("/", authenticate, deleteAllBlogs);
+// Content team (must stay above "/:slug")
+router.get("/admin/list", authenticateAdmin(ROLES.CONTENT), getAllBlogsAdmin);
+router.post("/", authenticateAdmin(ROLES.CONTENT), createBlog);
+router.patch("/:id", authenticateAdmin(ROLES.CONTENT), updateBlog);
+router.delete("/:id", authenticateAdmin(ROLES.CONTENT), deleteBlog);
+router.delete("/", authenticateAdmin(ROLES.SUPER), deleteAllBlogs);
+
+router.get("/:slug", getBlogBySlug);
 
 export default router;

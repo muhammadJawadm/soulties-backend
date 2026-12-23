@@ -11,27 +11,26 @@ export const getDashboardStats = async (_req, res) => {
     // ----------- TIME BOUNDS -----------
     const now = new Date();
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const thirtyDaysAgo = new Date(now.setDate(now.getDate() - 30));
+    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
 
     // ----------- USERS -----------
     const [totalUsers, newUsers, activeUsers] = await Promise.all([
       prisma.user.count(),
       prisma.user.count({ where: { createdAt: { gte: startOfMonth } } }),
-      prisma.user.count({ where: { updatedAt: { gte: thirtyDaysAgo } } }),
+      prisma.user.count({ where: { lastActiveAt: { gte: thirtyDaysAgo } } }),
     ]);
 
     // ----------- REVENUE -----------
-    const revenueAgg = await prisma.subscription.aggregate({
-      _sum: { price: true },
+    // Monthly recurring revenue = sum of the plan price of every currently-active subscription
+    const activeSubs = await prisma.subscription.findMany({
+      where: { planStatus: "ACTIVE", OR: [{ expirationDate: null }, { expirationDate: { gt: new Date() } }] },
+      select: { plan: { select: { name: true, price: true } } },
     });
-    const revenue = revenueAgg._sum.price || 0;
+    const revenue = activeSubs.reduce((sum, s) => sum + (parseFloat(s.plan?.price) || 0), 0);
 
     // ----------- ENGAGEMENT -----------
-    const engagedUsers = await prisma.activity.count({
-      where: { createdAt: { gte: thirtyDaysAgo } },
-    });
     const userEngagement = totalUsers
-      ? `${Math.min(((engagedUsers / totalUsers) * 100).toFixed(1), 100)}%`
+      ? `${Math.min((activeUsers / totalUsers) * 100, 100).toFixed(1)}%`
       : "0%";
 
     // ----------- DEMOGRAPHICS -----------
@@ -64,6 +63,10 @@ export const getDashboardStats = async (_req, res) => {
 
     // --- MATCH GROWTH 10 MONTHS ---
     const totalMatches = await prisma.match.count();
+    const connectedMatches = await prisma.match.count({ where: { status: "CONNECTED" } });
+    // Each connection is stored in both directions, so a pair counts once
+    const connectedPairs = Math.floor(connectedMatches / 2);
+    const matchSuccessRate = totalMatches ? Number(((connectedMatches / totalMatches) * 100).toFixed(1)) : 0;
     const perfectMatches = await prisma.match.count({
       where: { score: { gte: 90 } },
     });
@@ -94,6 +97,8 @@ export const getDashboardStats = async (_req, res) => {
 
     const matches = {
       totalMatches,
+      connectedPairs,
+      matchSuccessRate,
       perfectMatches,
       avgCompatibility: avgCompatibility.toFixed(1),
       mostCommonCompatibilityFocus:
@@ -109,24 +114,23 @@ export const getDashboardStats = async (_req, res) => {
     };
 
     // ----------- SUBSCRIPTIONS -----------
-    const plansRaw = await prisma.subscription.findMany({
-      select: {
-        plan: {
-          select: { name: true, price: true },
-        },
-      },
-    });
-
+    const byPlan = new Map();
+    for (const s of activeSubs) {
+      const name = s.plan?.name || "Unknown";
+      const row = byPlan.get(name) || { count: 0, revenue: 0 };
+      row.count += 1;
+      row.revenue += parseFloat(s.plan?.price) || 0;
+      byPlan.set(name, row);
+    }
+    const planRows = [...byPlan.entries()];
     const subscriptions = {
       totalSubscriptions: await prisma.subscription.count(),
-      activePlans: plansRaw.length,
+      activePlans: activeSubs.length,
       revenueByPlan: {
-        labels: plansRaw.map((p) => p.plan.name || "Unknown"),
-        series: plansRaw.map((p) => Number(p.plan.price || 0)),
+        labels: planRows.map(([name]) => name),
+        series: planRows.map(([, v]) => Number(v.revenue.toFixed(2))),
       },
-      mostPopular:
-        plansRaw.sort((a, b) => (b.plan.price || 0) - (a.plan.price || 0))[0]
-          ?.plan.name || "Free",
+      mostPopular: planRows.sort((a, b) => b[1].count - a[1].count)[0]?.[0] || "Free",
     };
 
     // ----------- LIFESTYLE -----------
@@ -208,6 +212,27 @@ export const getDashboardStats = async (_req, res) => {
         prisma.complaint.count({ where: { status: "Pending" } }),
       ]);
 
+    // ----------- SAFETY -----------
+    const [openReports, totalReports, suspendedUsers, bannedUsers, pendingVerifications, reportsByReason] = await Promise.all([
+      prisma.userReport.count({ where: { status: { in: ["OPEN", "REVIEWING"] } } }),
+      prisma.userReport.count(),
+      prisma.user.count({ where: { status: "SUSPENDED" } }),
+      prisma.user.count({ where: { status: "BANNED" } }),
+      prisma.verificationRequest.count({ where: { status: "PENDING" } }),
+      prisma.userReport.groupBy({ by: ["reason"], _count: { reason: true } }),
+    ]);
+    const safety = {
+      openReports,
+      totalReports,
+      suspendedUsers,
+      bannedUsers,
+      pendingVerifications,
+      reportsByReason: {
+        labels: reportsByReason.map((r) => r.reason),
+        series: reportsByReason.map((r) => r._count.reason),
+      },
+    };
+
     const reviewsAndFeedback = {
       totalReviews,
       averageRating: avgRatingAgg._avg.rating
@@ -219,7 +244,7 @@ export const getDashboardStats = async (_req, res) => {
 
     // ----------- COMMUNICATION METRICS -----------
     const [totalChats, totalMessages, activeConversations] = await Promise.all([
-      prisma.chat.count(),
+      Promise.resolve(connectedPairs),
       prisma.chat.count(),
       prisma.chat
         .groupBy({
@@ -267,6 +292,7 @@ export const getDashboardStats = async (_req, res) => {
         subscriptions,
         lifestyle,
         reviewsAndFeedback,
+        safety,
         comms,
         recentActivities: recentActivities.map((r) => ({
           admin: r.admin?.fullName || "Admin",
@@ -278,7 +304,7 @@ export const getDashboardStats = async (_req, res) => {
       "Dashboard stats fetched successfully"
     );
   } catch (err) {
-    console.log(err);
+    console.error(err);
     return errorResponse(res, "Failed to fetch dashboard stats");
   }
 };

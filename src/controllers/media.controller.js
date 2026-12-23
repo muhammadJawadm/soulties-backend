@@ -1,76 +1,75 @@
 import prisma from "../prisma/client.js";
+import cloudinary from "../libs/cloudinary.js";
+import { parsePagination, pageMeta } from "../utils/pagination.util.js";
+import { auditLog } from "../utils/audit.util.js";
+
+const resourceTypeFor = (mime = "") => {
+  if (mime.startsWith("image/") || mime === "application/pdf") return "image";
+  if (mime.startsWith("audio/") || mime.startsWith("video/")) return "video";
+  return "raw";
+};
+
+const canAccess = (req, media) =>
+  Boolean(req.admin) || (req.userId && media.userId === req.userId);
 
 export const createMediaHandler = async (req, res) => {
-  console.log("Media Uploaded", req.file);
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: "No file uploaded" });
-    }
-
-    const { mimetype, path, public_id } = req.file;
-
+    if (!req.file) return res.status(400).json({ success: false, error: "No file uploaded", message: "No file uploaded" });
+    const { mimetype, path, filename } = req.file;
     const newMedia = await prisma.media.create({
-      data: {
-        fileType: mimetype,
-        fileUrl: path,
-        publicId: public_id,
-      },
+      data: { fileType: mimetype, fileUrl: path, publicId: filename || req.file.public_id, userId: req.userId },
     });
-    return res.status(200).json({
-      message: "Media uploaded successfully",
-      media: newMedia,
-    });
+    return res.status(200).json({ success: true, message: "Media uploaded successfully", media: newMedia });
   } catch (error) {
-    console.error("Upload Error:", error);
-    return res.status(500).json({ error: "Failed to upload media" });
+    console.error("Upload Error:", error.message);
+    return res.status(500).json({ success: false, error: "Failed to upload media", message: "Failed to upload media" });
   }
 };
 
-export const getAllMediaHandler = async (_req, res) => {
+/** Admin staff: every upload. Users: only their own (?mine=true is implied for user tokens). */
+export const getAllMediaHandler = async (req, res) => {
   try {
-    const mediaList = await prisma.media.findMany({
-      orderBy: { createdAt: "desc" },
-    });
-
-    return res.status(200).json(mediaList);
+    const pg = parsePagination(req.query);
+    const where = req.admin ? {} : { userId: req.userId };
+    const [items, total] = await Promise.all([
+      prisma.media.findMany({ where, orderBy: { uploadedAt: "desc" }, skip: pg.skip, take: pg.take }),
+      prisma.media.count({ where }),
+    ]);
+    return res.status(200).json({ success: true, data: items, meta: pageMeta(pg, total) });
   } catch (error) {
-    console.error("Fetch Error:", error);
-    return res.status(500).json({ error: "Failed to fetch media" });
+    console.error("Fetch Error:", error.message);
+    return res.status(500).json({ success: false, error: "Failed to fetch media", message: "Failed to fetch media" });
   }
 };
 
 export const getMediaByIdHandler = async (req, res) => {
-  const { id } = req.params;
   try {
-    const media = await prisma.media.findUnique({
-      where: { id },
-    });
-
-    if (!media) {
-      return res.status(404).json({ error: "Media not found" });
-    }
-
+    const media = await prisma.media.findUnique({ where: { id: req.params.id } });
+    if (!media || !canAccess(req, media)) return res.status(404).json({ success: false, error: "Media not found", message: "Media not found" });
     return res.status(200).json(media);
   } catch (error) {
-    console.error("Get Error:", error);
-    return res.status(500).json({ error: "Failed to retrieve media" });
+    console.error("Get Error:", error.message);
+    return res.status(500).json({ success: false, error: "Failed to retrieve media", message: "Failed to retrieve media" });
   }
 };
 
 export const deleteMediaHandler = async (req, res) => {
-  const { id } = req.params;
   try {
-    const media = await prisma.media.findUnique({ where: { id } });
+    const media = await prisma.media.findUnique({ where: { id: req.params.id } });
+    if (!media || !canAccess(req, media)) return res.status(404).json({ success: false, error: "Media not found", message: "Media not found" });
 
-    if (!media) {
-      return res.status(404).json({ error: "Media not found" });
+    if (media.publicId) {
+      try {
+        await cloudinary.uploader.destroy(media.publicId, { resource_type: resourceTypeFor(media.fileType) });
+      } catch (e) {
+        console.warn("[media] Cloudinary delete failed:", e.message);
+      }
     }
-
-    await prisma.media.delete({ where: { id } });
-
-    return res.status(200).json({ message: "Media deleted successfully" });
+    await prisma.media.delete({ where: { id: media.id } });
+    if (req.admin) auditLog(req, "MEDIA_DELETED", media.id);
+    return res.status(200).json({ success: true, message: "Media deleted successfully" });
   } catch (error) {
-    console.error("Delete Error:", error);
-    return res.status(500).json({ error: "Failed to delete media" });
+    console.error("Delete Error:", error.message);
+    return res.status(500).json({ success: false, error: "Failed to delete media", message: "Failed to delete media" });
   }
 };

@@ -10,23 +10,20 @@ import {
   addUserSocialActivity,
   removeUserSocialActivity,
 } from "../controllers/social-activity.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
 router.get("/", getAllSocialActivities);
 router.get("/:id", getSocialActivityById);
 
-// Protected
-router.post("/", createSocialActivity);
-router.put("/:id", authenticate, updateSocialActivity);
-router.delete("/:id", authenticate, deleteSocialActivity);
-router.delete("/", authenticate, deleteAllSocialActivities);
+router.post("/", authenticateAdmin(ROLES.CONTENT), createSocialActivity);
+router.put("/:id", authenticateAdmin(ROLES.CONTENT), updateSocialActivity);
+router.delete("/:id", authenticateAdmin(ROLES.CONTENT), deleteSocialActivity);
+router.delete("/", authenticateAdmin(ROLES.SUPER), deleteAllSocialActivities);
 
-// User Social Activity Management
-router.get("/me/list", authenticate, getUserSocialActivities);
-router.post("/me/add", authenticate, addUserSocialActivity);
-router.post("/me/remove", authenticate, removeUserSocialActivity);
+router.get("/me/list", authenticateUser, getUserSocialActivities);
+router.post("/me/add", authenticateUser, addUserSocialActivity);
+router.post("/me/remove", authenticateUser, removeUserSocialActivity);
 
 export default router;
