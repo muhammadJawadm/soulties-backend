@@ -2,6 +2,7 @@ import express from "express";
 import {
   login,
   logout,
+  logoutAll,
   refreshToken,
   register,
   requestPasswordReset,
@@ -9,12 +10,11 @@ import {
   resetPassword,
   socialLogin,
   verifyAccount,
-  verifyOtp,
   completeOnboarding,
   checkEmailUnique,
   checkPhoneUnique,
 } from "../controllers/auth.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
@@ -32,7 +32,9 @@ router.post("/password/reset", resetPassword);
 
 router.post("/verify", verifyAccount);
 router.post("/verify/resend", resendVerification);
-router.post("/otp/verify", verifyOtp);
-router.post("/complete-onboarding", authenticate, completeOnboarding);
+
+// Authenticated
+router.post("/logout-all", authenticateUser, logoutAll);
+router.post("/complete-onboarding", authenticateUser, completeOnboarding);
 
 export default router;

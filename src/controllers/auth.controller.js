@@ -1,422 +1,235 @@
-import bcrypt from "bcryptjs";
+import { hashPassword, comparePassword, DUMMY_HASH } from "../utils/password.util.js";
+import { LoveLanguage, RelationshipType, CompatibilityFocus } from "@prisma/client";
 import admin from "../config/firebase.js";
 import prisma from "../prisma/client.js";
-import {
-  sendVerificationEmail,
-  sendPasswordResetEmail,
-} from "../utils/mailer.util.js";
-import {
-  generateMatchesForUser,
-  generateEnergySignature,
-} from "../utils/matchService.utils.js";
-import { generateAstroProfile } from "../utils/openai.util.js";
-import { mapToZodiac } from "../utils/astrology.util.js";
-import { generateInitialHoroscopesForUser } from "../jobs/astrology.cron.js";
+import env from "../config/env.js";
 import {
   errorResponse,
   forbiddenResponse,
-  notFoundResponse,
   successResponse,
   unauthorizedResponse,
   validationErrorResponse,
 } from "../utils/response.util.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
 import {
-  createAccessToken,
-  createRefreshTokenString,
-  upsertRefreshToken,
+  issueUserSession,
+  findRefreshSession,
+  rotateRefreshSession,
+  createUserAccessToken,
 } from "../utils/token.util.js";
+import { OTP_PURPOSE, sendOtp, verifyOtp as checkOtp } from "../services/otp.service.js";
+import { runPostProfileTasksInBackground } from "../services/astro.service.js";
+import { randomToken, sha256 } from "../utils/crypto.util.js";
+import { calculateAge, parseDob } from "../utils/age.util.js";
+import {
+  isEmail,
+  isPhone,
+  normalizeEmail,
+  normalizePhone,
+  passwordError,
+  isNonEmptyString,
+} from "../utils/validators.util.js";
+import { parseTime } from "../utils/astrologyCalculator.util.js";
+import { logEvent, EVENT } from "../utils/events.util.js";
 
-const REFRESH_TOKEN_EXPIRES_DAYS = parseInt(
-  process.env.REFRESH_TOKEN_EXPIRES_DAYS,
-  10,
-);
+const GENERIC_CODE_ERROR = "Invalid or expired code";
+
+const findUserByEmail = (email, args = {}) =>
+  prisma.user.findFirst({ where: { email: { equals: email, mode: "insensitive" } }, ...args });
+
+/** email or phone → user (with profile). */
+const findUserByIdentifier = async (identifier, args = {}) => {
+  const id = String(identifier || "").trim();
+  if (id.includes("@")) return findUserByEmail(normalizeEmail(id), args);
+  return prisma.user.findFirst({ where: { profile: { phoneNumber: normalizePhone(id) } }, ...args });
+};
+
+const num = (v) => (v === undefined || v === null || v === "" ? undefined : Number(v));
+const validCoord = (lat, lon) =>
+  lat === undefined ||
+  lon === undefined ||
+  (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180);
+
+const asIdList = (v) =>
+  Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === "string" && x.length <= 64))].slice(0, 100) : [];
+
+/** Only ids that exist — silently drops unknown ones instead of failing the whole request. */
+const validIds = async (tx, model, ids) =>
+  ids.length ? (await tx[model].findMany({ where: { id: { in: ids } }, select: { id: true } })).map((r) => ({ id: r.id })) : [];
+
+/** Shared validation for the birth + profile fields used by register and onboarding. */
+const validateProfileFields = (b, { requireBirth }) => {
+  const errors = [];
+  const req = (cond, field, message) => !cond && errors.push({ field, message });
+
+  if (requireBirth || b.fullName !== undefined) req(isNonEmptyString(b.fullName, 100), "fullName", "Full name is required");
+  if (requireBirth || b.gender !== undefined) req(isNonEmptyString(b.gender, 50), "gender", "Gender is required");
+
+  let dob;
+  if (requireBirth || b.dateOfBirth !== undefined) {
+    dob = parseDob(b.dateOfBirth);
+    if (!dob) errors.push({ field: "dateOfBirth", message: "A valid date of birth is required" });
+    else if (calculateAge(dob) < env.MIN_AGE)
+      errors.push({ field: "dateOfBirth", message: `You must be at least ${env.MIN_AGE} years old` });
+  }
+  if (requireBirth || b.locationOfBirth !== undefined)
+    req(isNonEmptyString(b.locationOfBirth, 200), "locationOfBirth", "Location of birth is required");
+  if (requireBirth || b.timeOfBirth !== undefined)
+    req(parseTime(b.timeOfBirth), "timeOfBirth", "Time of birth must look like HH:mm");
+  if (b.bio !== undefined && b.bio !== null) req(typeof b.bio === "string" && b.bio.length <= 1000, "bio", "Bio must be 1000 characters or fewer");
+  if (b.phoneNumber) req(isPhone(b.phoneNumber), "phoneNumber", "Phone number must be in international format, e.g. +15551234567");
+
+  const coords = {
+    birthLatitude: num(b.birthLatitude),
+    birthLongitude: num(b.birthLongitude),
+    latitude: num(b.latitude),
+    longitude: num(b.longitude),
+  };
+  req(validCoord(coords.birthLatitude, coords.birthLongitude), "birthLatitude", "Invalid birth coordinates");
+  req(validCoord(coords.latitude, coords.longitude), "latitude", "Invalid coordinates");
+  return { errors, dob, coords };
+};
+
+const profileData = (b, dob, coords) => ({
+  ...(b.fullName !== undefined && { fullName: b.fullName.trim() }),
+  ...(b.gender !== undefined && { gender: b.gender.trim() }),
+  ...(dob && { dateOfBirth: dob }),
+  ...(b.timeOfBirth !== undefined && { timeOfBirth: b.timeOfBirth }),
+  ...(b.locationOfBirth !== undefined && { locationOfBirth: b.locationOfBirth.trim() }),
+  ...(b.bio !== undefined && { bio: b.bio }),
+  ...(b.profileImage !== undefined && { profileImage: b.profileImage }),
+  ...(b.country !== undefined && { country: b.country }),
+  ...(b.phoneNumber && { phoneNumber: normalizePhone(b.phoneNumber) }),
+  ...Object.fromEntries(Object.entries(coords).filter(([, v]) => v !== undefined)),
+});
+
+/** Public shape of the logged-in user (never includes the password hash). */
+const safeUser = (id) =>
+  prisma.user.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      email: true,
+      isVerified: true,
+      isOnboarded: true,
+      profile: true,
+      astrologicalProfile: true,
+    },
+  });
 
 /**
  * Register user
  */
 export const register = async (req, res) => {
   try {
-    const {
-      email,
-      password,
-      fullName,
-      phoneNumber,
-      gender,
-      dateOfBirth,
-      profileImage,
-      locationOfBirth,
-      country,
-      timeOfBirth,
-      bio,
-      hobbies = [],
-      interests = [],
-      socialActivities = [],
-      isPrivate,
-      showLocation,
-    } = req.body;
-
-    // ---- VALIDATION ----
+    const b = req.body || {};
+    const email = normalizeEmail(b.email);
     const errors = [];
-    if (!email) errors.push({ field: "email", message: "Email is required" });
-    if (!password)
-      errors.push({ field: "password", message: "Password is required" });
-    if (!fullName)
-      errors.push({ field: "fullName", message: "Full name is required" });
-    if (!gender)
-      errors.push({ field: "gender", message: "Gender is required" });
-    if (!dateOfBirth)
-      errors.push({
-        field: "dateOfBirth",
-        message: "Date of birth is required",
-      });
-    if (!locationOfBirth)
-      errors.push({
-        field: "locationOfBirth",
-        message: "Location of birth is required",
-      });
-    if (!timeOfBirth)
-      errors.push({
-        field: "timeOfBirth",
-        message: "Time of birth is required",
-      });
+    if (!isEmail(email)) errors.push({ field: "email", message: "A valid email is required" });
+    const pwErr = passwordError(b.password);
+    if (pwErr) errors.push({ field: "password", message: pwErr });
+    const { errors: profileErrors, dob, coords } = validateProfileFields(b, { requireBirth: true });
+    errors.push(...profileErrors);
     if (errors.length) return validationErrorResponse(res, errors);
 
-    // ---- CHECK IF USER EXISTS ----
-    const existing = await prisma.user.findUnique({ where: { email } });
-    if (existing)
+    if (await findUserByEmail(email, { select: { id: true } }))
       return errorResponse(res, "User already exists with this email", 400);
+    const phone = b.phoneNumber ? normalizePhone(b.phoneNumber) : null;
+    if (phone && (await prisma.userProfile.findUnique({ where: { phoneNumber: phone }, select: { id: true } })))
+      return errorResponse(res, "This phone number is already registered to another account", 400);
 
-    // ---- CHECK IF PHONE NUMBER ALREADY IN USE ----
-    if (phoneNumber) {
-      const existingPhone = await prisma.userProfile.findUnique({
-        where: { phoneNumber },
-      });
-      if (existingPhone)
-        return errorResponse(
-          res,
-          "This phone number is already registered to another account",
-          400,
-        );
-    }
+    const hashedPassword = await hashPassword(b.password);
 
-    // ---- HASH PASSWORD ----
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const user = await prisma.$transaction(async (tx) => {
+      const hobbies = await validIds(tx, "hobby", asIdList(b.hobbies));
+      const interests = await validIds(tx, "interest", asIdList(b.interests));
+      const socialActivities = await validIds(tx, "socialActivity", asIdList(b.socialActivities));
 
-    // ---- CREATE USER & RELATED DATA ----
-    const { newUser, userProfile } = await prisma.$transaction(async (tx) => {
-      const newUser = await tx.user.create({
+      return tx.user.create({
         data: {
           email,
           password: hashedPassword,
           isVerified: false,
           isOnboarded: true,
-        },
-      });
-
-      const userProfile = await tx.userProfile.create({
-        data: {
-          userId: newUser.id,
-          fullName,
-          phoneNumber,
-          country,
-          gender,
-          dateOfBirth: new Date(dateOfBirth),
-          locationOfBirth,
-          timeOfBirth,
-          profileImage,
-          bio,
-          country,
-        },
-      });
-
-      await tx.privacySettings.create({
-        data: {
-          userId: newUser.id,
-          profilePublic: isPrivate ?? false,
-          showLocation: showLocation ?? true,
-        },
-      });
-
-      // Connect hobbies
-      if (hobbies.length) {
-        const validHobbies = await tx.hobby.findMany({
-          where: { id: { in: hobbies } },
-        });
-        if (validHobbies.length) {
-          await tx.user.update({
-            where: { id: newUser.id },
-            data: {
-              hobbies: { connect: validHobbies.map((h) => ({ id: h.id })) },
-            },
-          });
-        }
-      }
-
-      // Connect interests
-      if (interests.length) {
-        await tx.user.update({
-          where: { id: newUser.id },
-          data: { interests: { connect: interests.map((i) => ({ id: i })) } },
-        });
-      }
-
-      // Connect social activities
-      if (socialActivities.length) {
-        await tx.user.update({
-          where: { id: newUser.id },
-          data: {
-            socialActivities: {
-              connect: socialActivities.map((a) => ({ id: a })),
+          profile: { create: profileData({ ...b, phoneNumber: phone }, dob, coords) },
+          privacySettings: {
+            create: {
+              profilePublic: b.isPrivate === undefined ? true : !b.isPrivate,
+              showLocation: b.showLocation ?? true,
             },
           },
-        });
-      }
-
-      // Create empty astrological profile
-      await tx.astrologicalProfile.create({ data: { userId: newUser.id } });
-
-      return { newUser, userProfile };
+          astrologicalProfile: { create: {} },
+          hobbies: { connect: hobbies },
+          interests: { connect: interests },
+          socialActivities: { connect: socialActivities },
+        },
+      });
     });
 
-    if (Array.isArray(hobbies) && hobbies.length > 0) {
-      // Get only valid hobbies that exist in DB
-      const validHobbies = await prisma.hobby.findMany({
-        where: { id: { in: hobbies } },
-        select: { id: true },
-      });
+    await sendOtp({ userId: user.id, purpose: OTP_PURPOSE.EMAIL_VERIFICATION, to: email });
+    const { accessToken, refreshToken } = await issueUserSession(user, req);
 
-      if (validHobbies.length > 0) {
-        await prisma.user.update({
-          where: { id: newUser.id },
-          data: {
-            hobbies: {
-              connect: validHobbies.map((h) => ({ id: h.id })),
-            },
-          },
-        });
-      } else {
-        console.warn("⚠️ No valid hobbies found for IDs:", hobbies);
-      }
-    } else {
-      console.log("ℹ️ No hobbies provided, skipping hobby connection.");
-    }
-
-    // --- CONNECT INTERESTS ---
-    if (Array.isArray(interests) && interests.length > 0) {
-      const validInterests = await prisma.interest.findMany({
-        where: { id: { in: interests } },
-      });
-
-      if (validInterests.length > 0) {
-        await prisma.user.update({
-          where: { id: newUser.id },
-          data: {
-            interests: {
-              connect: validInterests.map((i) => ({ id: i.id })),
-            },
-          },
-        });
-      } else {
-        console.warn("No valid interests found for IDs:", interests);
-      }
-    }
-
-    if (Array.isArray(socialActivities) && socialActivities.length) {
-      const validActivities = await prisma.socialActivity.findMany({
-        where: { id: { in: socialActivities } },
-      });
-      if (validActivities.length) {
-        await prisma.user.update({
-          where: { id: newUser.id },
-          data: {
-            socialActivities: {
-              connect: validActivities.map((a) => ({ id: a.id })),
-            },
-          },
-        });
-      }
-    }
-
-    // ---- GENERATE ASTRO PROFILE ----
-    try {
-      // Format dateOfBirth as YYYY-MM-DD so OpenAI receives a consistent date string
-      const profileForAstro = {
-        ...userProfile,
-        dateOfBirth: userProfile.dateOfBirth
-          ? new Date(userProfile.dateOfBirth).toISOString().split("T")[0]
-          : null,
-      };
-
-      const astroData = await generateAstroProfile(profileForAstro);
-
-      if (astroData) {
-        await prisma.astrologicalProfile.update({
-          where: { userId: newUser.id },
-          data: astroData,
-        });
-
-        const signature = generateEnergySignature({
-          sunSign: astroData.sunSign,
-          moonSign: astroData.moonSign,
-        });
-
-        await prisma.userProfile.update({
-          where: { userId: newUser.id },
-          data: { energySignature: signature },
-        });
-      }
-
-      // Attempt immediate generation of Daily, Weekly, Monthly horoscopes
-      generateInitialHoroscopesForUser(newUser.id).catch((err) => {
-        console.error(
-          "Failed to generate initial horoscopes in background:",
-          err,
-        );
-      });
-    } catch (err) {
-      console.error("Astro profile generation failed:", err);
-    }
-
-    // ---- GENERATE MATCHES IMMEDIATELY ----
-    try {
-      await generateMatchesForUser(newUser.id);
-    } catch (err) {
-      console.error("Initial match generation failed:", err);
-    }
-
-    // ---- GENERATE OTP ----
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = new Date(Date.now() + 1000 * 60 * 60);
-
-    await prisma.otpVerification.create({
-      data: {
-        userId: newUser.id,
-        code,
-        purpose: "EMAIL_VERIFICATION",
-        expiresAt,
-        isUsed: false,
-      },
-    });
-
-    await sendVerificationEmail(email, code);
-    const accessToken = createAccessToken({ userId: newUser.id });
-    const refreshTokenString = createRefreshTokenString();
-
-    const refreshExpiresAt = new Date(
-      Date.now() + REFRESH_TOKEN_EXPIRES_DAYS * 24 * 60 * 60 * 1000,
-    );
-
-    await upsertRefreshToken(newUser.id, refreshTokenString, refreshExpiresAt);
+    // Chart, AI narrative, horoscopes and the first daily matches are built in the background
+    runPostProfileTasksInBackground(user.id);
 
     return successResponse(
       res,
       {
-        id: newUser.id,
-        email: newUser.email,
+        id: user.id,
+        email: user.email,
         accessToken,
-        refreshToken: refreshTokenString,
-        timeOfBirth,
-        locationOfBirth,
+        refreshToken,
+        requiresVerification: true,
+        timeOfBirth: b.timeOfBirth,
+        locationOfBirth: b.locationOfBirth,
       },
       "User registered successfully. Please verify your email.",
+      201
     );
   } catch (error) {
-    console.error(error);
+    console.error("Registration error:", error);
     return errorResponse(res, "Registration failed");
   }
 };
 
 /**
- * Login (email/password) + astrological matching
+ * Login (email or phone + password)
  */
 export const login = async (req, res) => {
   try {
     const { identifier, password } = req.body || {};
     const errors = [];
-
-    if (!identifier)
-      errors.push({
-        field: "identifier",
-        message: "Email or phone is required",
-      });
-
-    if (!password)
-      errors.push({
-        field: "password",
-        message: "Password is required",
-      });
-
+    if (!isNonEmptyString(identifier, 254))
+      errors.push({ field: "identifier", message: "Email or phone is required" });
+    if (!isNonEmptyString(password, 128)) errors.push({ field: "password", message: "Password is required" });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    // check if identifier is email or phone
-    const isEmail = identifier.includes("@");
+    const user = await findUserByIdentifier(identifier);
+    const valid = await comparePassword(password, user?.password || DUMMY_HASH);
+    if (!user || !valid) return unauthorizedResponse(res, "Invalid credentials");
 
-    // find user by email OR phone
-    const user = await prisma.user.findFirst({
-      where: isEmail
-        ? { email: identifier }
-        : { profile: { phoneNumber: identifier } },
-      include: {
-        astrologicalProfile: true,
-        UserToken: true,
-        profile: true,
-      },
-    });
+    if (user.status !== "ACTIVE") return forbiddenResponse(res, "This account has been suspended");
 
-    if (!user) return unauthorizedResponse(res, "User not found");
-
-    // verify password
-    const valid = await bcrypt.compare(password, user.password);
-    if (!valid) return unauthorizedResponse(res, "Invalid credentials");
-
-    // email verification check ONLY for email login
-    if (
-      isEmail &&
-      user.UserToken?.type === "VERIFICATION" &&
-      !user.isVerified
-    ) {
-      return forbiddenResponse(
-        res,
-        "Please verify your email before logging in",
-      );
+    if (!user.isVerified) {
+      return res.status(403).json({
+        success: false,
+        message: "Please verify your email before logging in",
+        data: { requiresVerification: true, channel: "email" },
+      });
     }
 
-    // create tokens
-    const accessToken = createAccessToken({ userId: user.id });
-    const refreshTokenString = createRefreshTokenString();
-    const refreshExpiresAt = new Date(
-      Date.now() + REFRESH_TOKEN_EXPIRES_DAYS * 24 * 60 * 60 * 1000,
-    );
-
-    await upsertRefreshToken(user.id, refreshTokenString, refreshExpiresAt);
-
-    // fetch safe user data
-    const safeUser = await prisma.user.findUnique({
-      where: { id: user.id },
-      select: {
-        id: true,
-        email: true,
-        profile: true,
-        astrologicalProfile: true,
-      },
-    });
-
-    // generate matches
-    let matches = [];
-    if (user.astrologicalProfile) {
-      matches = await generateMatchesForUser(user.id);
-    }
+    const { accessToken, refreshToken } = await issueUserSession(user, req);
+    await prisma.user.update({ where: { id: user.id }, data: { lastActiveAt: new Date() } });
+    logEvent(user.id, EVENT.LOGIN);
 
     return successResponse(
       res,
       {
-        user: safeUser,
+        user: await safeUser(user.id),
         accessToken,
-        refreshToken: refreshTokenString,
-        matches,
+        refreshToken,
+        matches: [], // fetched on demand from GET /match (daily pulls)
       },
-      "Login successful",
+      "Login successful"
     );
   } catch (err) {
     console.error("Login error:", err);
@@ -425,43 +238,29 @@ export const login = async (req, res) => {
 };
 
 /**
- * Refresh token
+ * Refresh token (rotates the refresh token for this device)
  */
 export const refreshToken = async (req, res) => {
   try {
-    const { refreshToken } = req.body || {};
-    if (!refreshToken)
-      return validationErrorResponse(res, [
-        { field: "refreshToken", message: "Refresh token required" },
-      ]);
+    const { refreshToken: raw } = req.body || {};
+    if (typeof raw !== "string" || !raw)
+      return validationErrorResponse(res, [{ field: "refreshToken", message: "Refresh token required" }]);
 
-    const stored = await prisma.userToken.findUnique({
-      where: { token: refreshToken },
-    });
-    if (!stored || !stored.isValid)
+    const stored = await findRefreshSession(raw);
+    if (!stored || !stored.isValid || stored.type !== "REFRESH")
       return unauthorizedResponse(res, "Invalid refresh token");
     if (stored.expiresAt < new Date()) {
-      // mark invalid
-      await prisma.userToken.update({
-        where: { id: stored.id },
-        data: { isValid: false },
-      });
+      await prisma.userToken.delete({ where: { id: stored.id } }).catch(() => {});
       return unauthorizedResponse(res, "Refresh token expired");
     }
+    const user = await prisma.user.findUnique({ where: { id: stored.userId }, omit: { password: true } });
+    if (!user || user.status !== "ACTIVE") return unauthorizedResponse(res, "Invalid refresh token");
 
-    // issue new access token
-    const accessToken = createAccessToken({ userId: stored.userId });
-    // Optionally rotate refresh token:
-    const newRefresh = createRefreshTokenString();
-    const newExpiresAt = new Date(
-      Date.now() + REFRESH_TOKEN_EXPIRES_DAYS * 24 * 60 * 60 * 1000,
-    );
-    await upsertRefreshToken(stored.userId, newRefresh, newExpiresAt);
-
+    const newRefresh = await rotateRefreshSession(stored.id);
     return successResponse(
       res,
-      { accessToken, refreshToken: newRefresh },
-      "Token refreshed successfully",
+      { accessToken: createUserAccessToken(user), refreshToken: newRefresh },
+      "Token refreshed successfully"
     );
   } catch (err) {
     console.error(err);
@@ -470,26 +269,14 @@ export const refreshToken = async (req, res) => {
 };
 
 /**
- * Logout (invalidate refresh token)
+ * Logout (invalidates this device's refresh token). Always succeeds — idempotent.
  */
 export const logout = async (req, res) => {
   try {
-    const { refreshToken } = req.body || {};
-    if (!refreshToken)
-      return validationErrorResponse(res, [
-        { field: "refreshToken", message: "Refresh token required" },
-      ]);
-
-    const stored = await prisma.userToken.findUnique({
-      where: { token: refreshToken },
-    });
-    if (!stored) return notFoundResponse(res, "Token not found");
-
-    await prisma.userToken.update({
-      where: { id: stored.id },
-      data: { isValid: false },
-    });
-
+    const { refreshToken: raw } = req.body || {};
+    if (typeof raw !== "string" || !raw)
+      return validationErrorResponse(res, [{ field: "refreshToken", message: "Refresh token required" }]);
+    await prisma.userToken.deleteMany({ where: { token: sha256(raw) } });
     return successResponse(res, null, "Logged out successfully");
   } catch (err) {
     console.error(err);
@@ -498,38 +285,35 @@ export const logout = async (req, res) => {
 };
 
 /**
- * Request password reset (generate token in UserToken OR OtpVerification)
+ * Logout from every device (also kills outstanding access tokens)
+ */
+export const logoutAll = async (req, res) => {
+  try {
+    await prisma.$transaction([
+      prisma.userToken.deleteMany({ where: { userId: req.userId } }),
+      prisma.user.update({ where: { id: req.userId }, data: { tokenVersion: { increment: 1 } } }),
+    ]);
+    return successResponse(res, null, "Logged out from all devices");
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, "Failed to logout");
+  }
+};
+
+/**
+ * Request password reset by email. Always answers the same way (no account enumeration).
  */
 export const requestPasswordReset = async (req, res) => {
   try {
-    const { email } = req.body || {};
-    if (!email)
-      return validationErrorResponse(res, [
-        { field: "email", message: "Email required" },
-      ]);
+    const email = normalizeEmail(req.body?.email || req.body?.identifier);
+    if (!isEmail(email))
+      return validationErrorResponse(res, [{ field: "email", message: "A valid email is required" }]);
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return notFoundResponse(res, "User not found");
-
-    const code = Math.floor(100000 + Math.random() * 900000).toString(); // 6-digit code
-    const expiresAt = new Date(Date.now() + 1000 * 60 * 60); // 1 hour
-
-    // upsert OtpVerification for password reset (userId unique)
-    await prisma.otpVerification.upsert({
-      where: { userId: user.id },
-      update: { code, purpose: "PASSWORD_RESET", expiresAt, isUsed: false },
-      create: {
-        code,
-        purpose: "PASSWORD_RESET",
-        expiresAt,
-        isUsed: false,
-        userId: user.id,
-      },
-    });
-
-    await sendPasswordResetEmail(email, code);
-
-    return successResponse(res, null, "Password reset code sent");
+    const user = await findUserByEmail(email);
+    if (user && user.status === "ACTIVE") {
+      await sendOtp({ userId: user.id, purpose: OTP_PURPOSE.PASSWORD_RESET, to: user.email });
+    }
+    return successResponse(res, null, "If an account exists, a reset code has been sent");
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to request password reset");
@@ -537,44 +321,31 @@ export const requestPasswordReset = async (req, res) => {
 };
 
 /**
- * Reset password using code
+ * Reset password using the emailed code
  */
 export const resetPassword = async (req, res) => {
   try {
-    const { email, code, newPassword } = req.body || {};
+    const { code, newPassword } = req.body || {};
+    const email = normalizeEmail(req.body?.email || req.body?.identifier);
     const errors = [];
-    if (!email) errors.push({ field: "email", message: "Email required" });
+    if (!isEmail(email)) errors.push({ field: "email", message: "A valid email is required" });
     if (!code) errors.push({ field: "code", message: "Code required" });
-    if (!newPassword)
-      errors.push({ field: "newPassword", message: "New password required" });
+    const pwErr = passwordError(newPassword);
+    if (pwErr) errors.push({ field: "newPassword", message: pwErr });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return notFoundResponse(res, "User not found");
+    const user = await findUserByEmail(email);
+    const check = user ? await checkOtp(user.id, OTP_PURPOSE.PASSWORD_RESET, code) : { ok: false };
+    if (!check.ok) return unauthorizedResponse(res, GENERIC_CODE_ERROR);
 
-    const otp = await prisma.otpVerification.findUnique({
-      where: { userId: user.id },
-    });
-    if (!otp || otp.isUsed || otp.code !== code || otp.expiresAt < new Date()) {
-      return unauthorizedResponse(res, "Invalid or expired code");
-    }
-
-    const hashed = await bcrypt.hash(newPassword, 10);
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { password: hashed },
-    });
-    await prisma.otpVerification.update({
-      where: { id: otp.id },
-      data: { isUsed: true },
-    });
-
-    // Invalidate existing refresh token(s)
-    await prisma.userToken.updateMany({
-      where: { userId: user.id },
-      data: { isValid: false },
-    });
-
+    await prisma.$transaction([
+      prisma.user.update({
+        where: { id: user.id },
+        // a successful reset proves control of the mailbox
+        data: { password: await hashPassword(newPassword), tokenVersion: { increment: 1 }, isVerified: true },
+      }),
+      prisma.userToken.deleteMany({ where: { userId: user.id } }),
+    ]);
     return successResponse(res, null, "Password reset successful");
   } catch (err) {
     console.error(err);
@@ -583,37 +354,21 @@ export const resetPassword = async (req, res) => {
 };
 
 /**
- * Verify account using code
+ * Verify email using code
  */
 export const verifyAccount = async (req, res) => {
   try {
     const { email, code } = req.body || {};
     const errors = [];
-    if (!email) errors.push({ field: "email", message: "Email required" });
+    if (!isEmail(email)) errors.push({ field: "email", message: "Email required" });
     if (!code) errors.push({ field: "code", message: "Code required" });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return notFoundResponse(res, "User not found");
+    const user = await findUserByEmail(normalizeEmail(email), { select: { id: true } });
+    const check = user ? await checkOtp(user.id, OTP_PURPOSE.EMAIL_VERIFICATION, code) : { ok: false };
+    if (!check.ok) return unauthorizedResponse(res, GENERIC_CODE_ERROR);
 
-    const otp = await prisma.otpVerification.findUnique({
-      where: { userId: user.id },
-    });
-    if (!otp || otp.isUsed || otp.code !== code || otp.expiresAt < new Date()) {
-      return unauthorizedResponse(res, "Invalid or expired code");
-    }
-
-    // Mark user as verified
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { isVerified: true },
-    });
-
-    await prisma.otpVerification.update({
-      where: { id: otp.id },
-      data: { isUsed: true },
-    });
-
+    await prisma.user.update({ where: { id: user.id }, data: { isVerified: true } });
     return successResponse(res, null, "Account verified successfully");
   } catch (err) {
     console.error(err);
@@ -622,76 +377,21 @@ export const verifyAccount = async (req, res) => {
 };
 
 /**
- * Resend verification
+ * Resend email verification (same answer whether or not the account exists)
  */
 export const resendVerification = async (req, res) => {
   try {
     const { email } = req.body || {};
-    if (!email)
-      return validationErrorResponse(res, [
-        { field: "email", message: "Email required" },
-      ]);
+    if (!isEmail(email)) return validationErrorResponse(res, [{ field: "email", message: "Email required" }]);
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return notFoundResponse(res, "User not found");
-
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24); // 24 hours
-
-    await prisma.otpVerification.upsert({
-      where: { userId: user.id },
-      update: { code, purpose: "EMAIL_VERIFICATION", expiresAt, isUsed: false },
-      create: {
-        code,
-        purpose: "EMAIL_VERIFICATION",
-        expiresAt,
-        isUsed: false,
-        userId: user.id,
-      },
-    });
-
-    await sendVerificationEmail(email, code);
-
-    return successResponse(res, null, "Verification code resent");
+    const user = await findUserByEmail(normalizeEmail(email));
+    if (user && !user.isVerified && user.status === "ACTIVE") {
+      await sendOtp({ userId: user.id, purpose: OTP_PURPOSE.EMAIL_VERIFICATION, to: user.email });
+    }
+    return successResponse(res, null, "If the account needs verification, a code has been sent");
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to resend verification");
-  }
-};
-
-/**
- * Verify OTP (generic - for phone or other purposes)
- */
-export const verifyOtp = async (req, res) => {
-  try {
-    const { userId, code, purpose } = req.body || {};
-    const errors = [];
-    if (!userId) errors.push({ field: "userId", message: "userId required" });
-    if (!code) errors.push({ field: "code", message: "code required" });
-    if (!purpose)
-      errors.push({ field: "purpose", message: "purpose required" });
-    if (errors.length) return validationErrorResponse(res, errors);
-
-    const otp = await prisma.otpVerification.findUnique({ where: { userId } });
-    if (
-      !otp ||
-      otp.isUsed ||
-      otp.code !== code ||
-      otp.purpose !== purpose ||
-      otp.expiresAt < new Date()
-    ) {
-      return unauthorizedResponse(res, "Invalid or expired OTP");
-    }
-
-    await prisma.otpVerification.update({
-      where: { id: otp.id },
-      data: { isUsed: true },
-    });
-
-    return successResponse(res, null, "OTP verified");
-  } catch (err) {
-    console.error(err);
-    return errorResponse(res, "Failed to verify OTP");
   }
 };
 
@@ -700,124 +400,65 @@ export const verifyOtp = async (req, res) => {
  */
 export const socialLogin = async (req, res) => {
   try {
-    const { idToken } = req.body;
+    const { idToken } = req.body || {};
+    if (typeof idToken !== "string" || !idToken)
+      return validationErrorResponse(res, [{ field: "idToken", message: "Firebase ID token is required" }]);
 
-    if (!idToken) {
-      return validationErrorResponse(res, [
-        { field: "idToken", message: "Firebase ID token is required" },
-      ]);
-    }
-
-    // Verify Firebase token
-    let decodedToken;
+    let decoded;
     try {
-      decodedToken = await admin.auth().verifyIdToken(idToken);
+      decoded = await admin.auth().verifyIdToken(idToken);
     } catch (error) {
-      console.error("Firebase token verification failed:", error);
+      console.warn("Firebase token verification failed:", error.code || error.message);
       return unauthorizedResponse(res, "Invalid Firebase token");
     }
 
-    const { email, name, picture, uid, firebase } = decodedToken;
+    const { name, picture, uid, firebase } = decoded;
+    const email = normalizeEmail(decoded.email);
+    if (!email) return errorResponse(res, "Email not provided by social provider", 400);
+    // Linking to an existing account by email is only safe if the provider verified that email
+    if (decoded.email_verified !== true)
+      return errorResponse(res, "Your social account's email is not verified", 400);
 
-    if (!email) {
-      return errorResponse(res, "Email not provided by social provider", 400);
-    }
-
-    // Map Firebase provider to our AuthProvider enum
     const signInProvider = firebase?.sign_in_provider;
-    let provider = "GOOGLE"; // Default to Google if it's one of them
-    if (signInProvider === "apple.com") provider = "APPLE";
-    else if (signInProvider === "phone") provider = "PHONE";
-    else if (signInProvider === "password") provider = "EMAIL";
+    const provider = signInProvider === "apple.com" ? "APPLE" : signInProvider === "phone" ? "PHONE" : signInProvider === "password" ? "EMAIL" : "GOOGLE";
 
-    // Find or create user
     let user = await prisma.user.findFirst({
-      where: {
-        OR: [{ email }, { firebaseUid: uid }],
-      },
-      include: {
-        profile: true,
-        astrologicalProfile: true,
-      },
+      where: { OR: [{ firebaseUid: uid }, { email: { equals: email, mode: "insensitive" } }] },
     });
 
+    if (user && user.status !== "ACTIVE") return forbiddenResponse(res, "This account has been suspended");
+
     if (!user) {
-      // Create new user (social logins are pre-verified)
       user = await prisma.user.create({
         data: {
           email,
           firebaseUid: uid,
-          provider: provider,
-          password: await bcrypt.hash(Math.random().toString(36), 10), // Random password for social users
+          provider,
+          password: await hashPassword(randomToken(24)), // unusable random password
           isVerified: true,
           isOnboarded: false,
           profile: {
             create: {
-              fullName: name || "Social User",
+              fullName: name || "Soul Ties Member",
               profileImage: picture,
-              dateOfBirth: new Date("1990-01-01"), // Placeholder, user should update later
-              gender: "Not Specified", // Placeholder
+              dateOfBirth: new Date("2000-01-01"), // placeholder — replaced in onboarding (required there)
+              gender: "Not Specified",
             },
           },
-          astrologicalProfile: {
-            create: {},
-          },
-        },
-        include: {
-          profile: true,
-          astrologicalProfile: true,
+          privacySettings: { create: {} },
+          astrologicalProfile: { create: {} },
         },
       });
-
-      // Optionally generate initial matches if needed
-      try {
-        await generateMatchesForUser(user.id);
-      } catch (err) {
-        console.error("Match generation failed for social user:", err);
-      }
-    } else {
-      // Update existing user with firebaseUid and provider if not set
-      if (!user.firebaseUid || user.provider === "EMAIL") {
-        user = await prisma.user.update({
-          where: { id: user.id },
-          data: {
-            firebaseUid: uid,
-            provider: provider,
-          },
-          include: {
-            profile: true,
-            astrologicalProfile: true,
-          },
-        });
-      }
+    } else if (!user.firebaseUid) {
+      user = await prisma.user.update({ where: { id: user.id }, data: { firebaseUid: uid, provider, isVerified: true } });
     }
 
-    // Create tokens
-    const accessToken = createAccessToken({ userId: user.id });
-    const refreshTokenString = createRefreshTokenString();
-    const refreshExpiresAt = new Date(
-      Date.now() + REFRESH_TOKEN_EXPIRES_DAYS * 24 * 60 * 60 * 1000,
-    );
-
-    await upsertRefreshToken(user.id, refreshTokenString, refreshExpiresAt);
-
-    // Fetch safe user data
-    const safeUser = {
-      id: user.id,
-      email: user.email,
-      isOnboarded: user.isOnboarded,
-      profile: user.profile,
-      astrologicalProfile: user.astrologicalProfile,
-    };
-
+    const { accessToken, refreshToken } = await issueUserSession(user, req);
+    await prisma.user.update({ where: { id: user.id }, data: { lastActiveAt: new Date() } });
     return successResponse(
       res,
-      {
-        user: safeUser,
-        accessToken,
-        refreshToken: refreshTokenString,
-      },
-      "Social login successful",
+      { user: await safeUser(user.id), accessToken, refreshToken },
+      "Social login successful"
     );
   } catch (error) {
     console.error("Social login error:", error);
@@ -830,155 +471,61 @@ export const socialLogin = async (req, res) => {
  */
 export const completeOnboarding = async (req, res) => {
   try {
-    const auth = req.user;
-    const {
-      fullName,
-      gender,
-      dateOfBirth,
-      timeOfBirth,
-      locationOfBirth,
-      bio,
-      profileImage,
-      country,
-      phoneNumber,
-      hobbies,
-      interests,
-      socialActivities,
-      soulmateBelief,
+    const userId = req.userId;
+    const b = req.body || {};
+    const firstTime = !req.user.isOnboarded;
+
+    const { errors, dob, coords } = validateProfileFields(b, { requireBirth: firstTime });
+    const bad = (v, allowed) => v !== undefined && v !== null && !allowed.includes(v);
+    const loveLanguages = b.loveLanguages;
+    if (loveLanguages !== undefined && (!Array.isArray(loveLanguages) || loveLanguages.some((l) => bad(l, Object.values(LoveLanguage)))))
+      errors.push({ field: "loveLanguages", message: `Must be an array of: ${Object.values(LoveLanguage).join(", ")}` });
+    if (bad(b.relationshipType, Object.values(RelationshipType)))
+      errors.push({ field: "relationshipType", message: `Must be one of: ${Object.values(RelationshipType).join(", ")}` });
+    if (bad(b.compatibilityFocus, Object.values(CompatibilityFocus)))
+      errors.push({ field: "compatibilityFocus", message: `Must be one of: ${Object.values(CompatibilityFocus).join(", ")}` });
+    if (errors.length) return validationErrorResponse(res, errors);
+
+    if (b.phoneNumber) {
+      const phone = normalizePhone(b.phoneNumber);
+      const taken = await prisma.userProfile.findUnique({ where: { phoneNumber: phone }, select: { userId: true } });
+      if (taken && taken.userId !== userId)
+        return errorResponse(res, "This phone number is already registered to another account", 400);
+    }
+
+    const prefData = {
+      soulmateBelief: b.soulmateBelief,
       loveLanguages,
-      relationshipType,
-      sharedSpirituality,
-      independenceInLove,
-      compatibilityFocus,
-    } = req.body;
-
-    const user = await prisma.user.findUnique({
-      where: { id: auth.id },
-      include: { profile: true },
-    });
-
-    if (!user) return notFoundResponse(res, "User not found");
+      relationshipType: b.relationshipType,
+      sharedSpirituality: b.sharedSpirituality,
+      independenceInLove: b.independenceInLove,
+      compatibilityFocus: b.compatibilityFocus,
+      minAge: Number.isInteger(b.minAge) ? Math.max(b.minAge, env.MIN_AGE) : undefined,
+      maxAge: Number.isInteger(b.maxAge) ? Math.min(b.maxAge, 120) : undefined,
+      maxDistance: Number.isInteger(b.maxDistance) ? b.maxDistance : undefined,
+      interestedIn: Array.isArray(b.interestedIn) ? b.interestedIn.filter((g) => typeof g === "string").slice(0, 10) : undefined,
+    };
 
     await prisma.$transaction(async (tx) => {
-      // 1. Update Profile
       await tx.userProfile.update({
-        where: { userId: auth.id },
-        data: {
-          fullName,
-          gender,
-          dateOfBirth: dateOfBirth ? new Date(dateOfBirth) : undefined,
-          timeOfBirth,
-          locationOfBirth,
-          bio,
-          profileImage,
-          country,
-          phoneNumber,
-        },
+        where: { userId },
+        data: profileData({ ...b, phoneNumber: b.phoneNumber ? normalizePhone(b.phoneNumber) : undefined }, dob, coords),
       });
 
-      // 2. Connect Lifestyle (Hobbies, Interests, Activities)
-      if (hobbies || interests || socialActivities) {
-        await tx.user.update({
-          where: { id: auth.id },
-          data: {
-            ...(hobbies && {
-              hobbies: { connect: hobbies.map((id) => ({ id })) },
-            }),
-            ...(interests && {
-              interests: { connect: interests.map((id) => ({ id })) },
-            }),
-            ...(socialActivities && {
-              socialActivities: {
-                connect: socialActivities.map((id) => ({ id })),
-              },
-            }),
-          },
-        });
-      }
+      const rel = {};
+      if (b.hobbies) rel.hobbies = { set: await validIds(tx, "hobby", asIdList(b.hobbies)) };
+      if (b.interests) rel.interests = { set: await validIds(tx, "interest", asIdList(b.interests)) };
+      if (b.socialActivities) rel.socialActivities = { set: await validIds(tx, "socialActivity", asIdList(b.socialActivities)) };
+      await tx.user.update({ where: { id: userId }, data: { ...rel, isOnboarded: true } });
 
-      // 3. Upsert Preferences
       await tx.preferences.upsert({
-        where: { userId: auth.id },
-        create: {
-          userId: auth.id,
-          soulmateBelief,
-          loveLanguages,
-          relationshipType,
-          sharedSpirituality,
-          independenceInLove,
-          compatibilityFocus,
-        },
-        update: {
-          soulmateBelief,
-          loveLanguages,
-          relationshipType,
-          sharedSpirituality,
-          independenceInLove,
-          compatibilityFocus,
-        },
-      });
-
-      // 4. Mark as Onboarded
-      await tx.user.update({
-        where: { id: auth.id },
-        data: { isOnboarded: true },
+        where: { userId },
+        create: { userId, ...prefData },
+        update: prefData,
       });
     });
 
-    // 5. Trigger Async Operations (Astro Profile & Matches)
-    const updatedProfile = await prisma.userProfile.findUnique({
-      where: { userId: auth.id },
-    });
-
-    // Generate Astro Profile
-    // Generate Astro Profile
-    try {
-      // Format dateOfBirth as YYYY-MM-DD so OpenAI receives a clean date string
-      const profileForAstro = {
-        ...updatedProfile,
-        dateOfBirth: updatedProfile?.dateOfBirth
-          ? new Date(updatedProfile.dateOfBirth).toISOString().split("T")[0]
-          : null,
-      };
-
-      const astroData = await generateAstroProfile(profileForAstro);
-      if (astroData) {
-        await prisma.astrologicalProfile.upsert({
-          where: { userId: auth.id },
-          update: astroData,
-          create: { ...astroData, userId: auth.id },
-        });
-
-        const signature = generateEnergySignature({
-          sunSign: astroData.sunSign,
-          moonSign: astroData.moonSign,
-        });
-
-        await prisma.userProfile.update({
-          where: { userId: auth.id },
-          data: { energySignature: signature },
-        });
-
-        // Generate initial horoscopes after onboarding astro profile is set
-        generateInitialHoroscopesForUser(auth.id).catch((err) => {
-          console.error("Failed to generate initial horoscopes in background:", err);
-        });
-      } else {
-        console.error(`[completeOnboarding] generateAstroProfile returned null for user ${auth.id}.`);
-      }
-    } catch (err) {
-      console.error("Onboarding: Astro profile generation failed:", err);
-    }
-
-    // Generate Matches
-    try {
-      generateMatchesForUser(auth.id).catch((err) => {
-        console.error("Onboarding: Match generation failed:", err);
-      });
-    } catch (err) {
-      console.error("Onboarding: Match generation failed:", err);
-    }
-
+    runPostProfileTasksInBackground(userId, { resetStale: Boolean(dob || b.timeOfBirth || b.locationOfBirth) && !firstTime });
     return successResponse(res, null, "Onboarding completed successfully");
   } catch (error) {
     console.error("Onboarding error:", error);
@@ -991,21 +538,14 @@ export const completeOnboarding = async (req, res) => {
  */
 export const checkEmailUnique = async (req, res) => {
   try {
-    const { email } = req.body || {};
-    if (!email) {
-      return validationErrorResponse(res, [
-        { field: "email", message: "Email is required" },
-      ]);
-    }
-    const existing = await prisma.user.findUnique({ where: { email } });
-    if (existing) {
-      return successResponse(
-        res,
-        { isUnique: false },
-        "Email is already registered",
-      );
-    }
-    return successResponse(res, { isUnique: true }, "Email is unique");
+    const email = normalizeEmail(req.body?.email);
+    if (!isEmail(email)) return validationErrorResponse(res, [{ field: "email", message: "A valid email is required" }]);
+    const existing = await findUserByEmail(email, { select: { id: true } });
+    return successResponse(
+      res,
+      { isUnique: !existing },
+      existing ? "Email is already registered" : "Email is unique"
+    );
   } catch (err) {
     console.error("Check email error:", err);
     return errorResponse(res, "Failed to check email uniqueness");
@@ -1018,22 +558,17 @@ export const checkEmailUnique = async (req, res) => {
 export const checkPhoneUnique = async (req, res) => {
   try {
     const { phoneNumber } = req.body || {};
-    if (!phoneNumber) {
-      return validationErrorResponse(res, [
-        { field: "phoneNumber", message: "Phone number is required" },
-      ]);
-    }
+    if (!isPhone(phoneNumber))
+      return validationErrorResponse(res, [{ field: "phoneNumber", message: "A valid phone number is required" }]);
     const existing = await prisma.userProfile.findUnique({
-      where: { phoneNumber },
+      where: { phoneNumber: normalizePhone(phoneNumber) },
+      select: { id: true },
     });
-    if (existing) {
-      return successResponse(
-        res,
-        { isUnique: false },
-        "Phone number is already registered",
-      );
-    }
-    return successResponse(res, { isUnique: true }, "Phone number is unique");
+    return successResponse(
+      res,
+      { isUnique: !existing },
+      existing ? "Phone number is already registered" : "Phone number is unique"
+    );
   } catch (err) {
     console.error("Check phone error:", err);
     return errorResponse(res, "Failed to check phone number uniqueness");

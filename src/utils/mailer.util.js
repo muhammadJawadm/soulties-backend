@@ -1,70 +1,69 @@
 import nodemailer from "nodemailer";
+import env from "../config/env.js";
 
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: process.env.SMTP_PORT || 587,
-  secure: false,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
+let transporter;
+const getTransporter = () => {
+  if (transporter) return transporter;
+  if (!env.EMAIL_HOST) return null;
+  transporter = nodemailer.createTransport({
+    host: env.EMAIL_HOST,
+    port: env.EMAIL_PORT,
+    secure: env.EMAIL_SECURE || env.EMAIL_PORT === 465,
+    auth: env.EMAIL_USER ? { user: env.EMAIL_USER, pass: env.EMAIL_PASSWORD } : undefined,
+  });
+  return transporter;
+};
 
-/**
- * Send Email
- */
+const escapeHtml = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+/** Sends an email. Throws on failure (callers decide whether that is fatal). */
 export const sendEmail = async (to, subject, html) => {
+  const t = getTransporter();
+  if (!t) {
+    if (env.isProduction) throw new Error("Email is not configured");
+    console.warn(`[mailer] Email not configured; skipped "${subject}" to ${to}`);
+    return;
+  }
   try {
-    await transporter.sendMail({
-      from: `"${process.env.APP_NAME || "MyApp"}" <${process.env.SMTP_FROM}>`,
+    await t.sendMail({
+      from: `"${env.APP_NAME}" <${env.EMAIL_FROM || env.EMAIL_USER}>`,
       to,
       subject,
       html,
     });
-    console.log("Email Sent", html, to);
   } catch (err) {
-    console.error("Email sending failed:", err);
+    console.error("Email sending failed:", err.message);
     throw new Error("Failed to send email");
   }
 };
 
-/**
- * Send Verification Email (OTP based)
- */
-export const sendVerificationEmail = async (to, otp) => {
-  const html = `
-    <h2>Email Verification</h2>
-    <p>Thank you for registering! Use the OTP below to verify your email:</p>
-    <h3>${otp}</h3>
-    <p>This code will expire in 5 minutes.</p>
-  `;
-  console.log("Email Sent", html);
-  return sendEmail(to, "Verify Your Email", html);
-};
+const otpEmail = (title, intro, otp, outro = "") => `
+  <div style="font-family:Arial,sans-serif;max-width:480px;margin:auto">
+    <h2>${escapeHtml(title)}</h2>
+    <p>${escapeHtml(intro)}</p>
+    <p style="font-size:28px;letter-spacing:6px;font-weight:bold">${escapeHtml(otp)}</p>
+    <p>This code expires in ${env.OTP_EXPIRES_IN_MINUTES} minutes. ${escapeHtml(outro)}</p>
+  </div>`;
 
-/**
- * Send OTP Email (for login/2FA/etc.)
- */
-export const sendOtpEmail = async (to, otp) => {
-  const html = `
-    <h2>Your OTP Code</h2>
-    <p>Use the following OTP to continue:</p>
-    <h3>${otp}</h3>
-    <p>This code will expire in 5 minutes.</p>
-  `;
-  return sendEmail(to, "Your OTP Code", html);
-};
+export const sendVerificationEmail = (to, otp) =>
+  sendEmail(
+    to,
+    "Verify your email",
+    otpEmail("Email verification", "Use this code to verify your email address:", otp)
+  );
 
-/**
- * Send Password Reset Email (OTP based)
- */
-export const sendPasswordResetEmail = async (to, otp) => {
-  const html = `
-    <h2>Password Reset</h2>
-    <p>You requested to reset your password. Use the OTP below to proceed:</p>
-    <h3>${otp}</h3>
-    <p>This code will expire in 5 minutes. If you did not request this, please ignore this email.</p>
-  `;
-  console.log("Email Sent", html);
-  return sendEmail(to, "Reset Your Password", html);
-};
+export const sendOtpEmail = (to, otp) =>
+  sendEmail(to, "Your verification code", otpEmail("Your code", "Use this code to continue:", otp));
+
+export const sendPasswordResetEmail = (to, otp) =>
+  sendEmail(
+    to,
+    "Reset your password",
+    otpEmail(
+      "Password reset",
+      "Use this code to reset your password:",
+      otp,
+      "If you did not request this, you can ignore this email."
+    )
+  );

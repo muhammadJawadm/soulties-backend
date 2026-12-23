@@ -3,6 +3,7 @@ import {
   successResponse,
   errorResponse,
   notFoundResponse,
+  validationErrorResponse,
 } from "../utils/response.util.js";
 
 /**
@@ -75,5 +76,34 @@ export const deleteAllPrivacySettings = async (_req, res) => {
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to delete privacy settings");
+  }
+};
+
+const PRIVACY_FIELDS = ["profilePublic", "showLocation", "showZodiac", "showHobbies", "showInterests", "showActivities", "showSocial"];
+
+/**
+ * Update privacy settings (protected) — all fields are booleans.
+ *   profilePublic=false → only people you are connected with see your full profile.
+ */
+export const updateMyPrivacySettings = async (req, res) => {
+  try {
+    const data = {};
+    const errors = [];
+    for (const k of PRIVACY_FIELDS) {
+      if (req.body?.[k] === undefined) continue;
+      typeof req.body[k] === "boolean" ? (data[k] = req.body[k]) : errors.push({ field: k, message: `${k} must be true or false` });
+    }
+    if (errors.length) return validationErrorResponse(res, errors);
+    if (!Object.keys(data).length) return validationErrorResponse(res, [{ field: "body", message: "Nothing to update" }]);
+
+    const settings = await prisma.privacySettings.upsert({
+      where: { userId: req.userId },
+      update: data,
+      create: { userId: req.userId, ...data },
+    });
+    return successResponse(res, settings, "Privacy settings updated successfully");
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, "Failed to update privacy settings");
   }
 };

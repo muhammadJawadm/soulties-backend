@@ -1,29 +1,33 @@
 {
   "name": "soulties-be",
-  "version": "1.0",
-  "description": "",
+  "version": "1.1.0",
+  "description": "Soul Ties backend — astrology-based matching, chat, subscriptions and admin API",
   "main": "src/index.js",
   "scripts": {
     "dev": "nodemon src/index.js",
     "start": "node src/index.js",
-    "pm2:start": "pm2 start ecosystem.config.js",
-    "pm2:start:prod": "pm2 start ecosystem.config.js --env production",
+    "check": "node scripts/check-syntax.mjs",
+    "pm2:start": "pm2 start ecosystem.config.cjs",
+    "pm2:start:prod": "pm2 start ecosystem.config.cjs --env production",
     "pm2:stop": "pm2 stop soulties-backend",
     "pm2:restart": "pm2 restart soulties-backend",
     "pm2:logs": "pm2 logs soulties-backend",
     "pm2:status": "pm2 status",
     "prisma:generate": "prisma generate",
-    "prisma:migrate": "prisma migrate dev --name init",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:deploy": "prisma migrate deploy",
     "prisma:push": "prisma db push",
     "prisma:studio": "prisma studio",
-    "seed": "node prisma/seed.mjs"
+    "postinstall": "prisma generate",
+    "seed:essentials": "node prisma/seed-essentials.mjs",
+    "seed:content": "node prisma/seed-content-pages.js",
+    "lint": "eslint src prisma scripts"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "@faker-js/faker": "^10.1.0",
     "@prisma/client": "^6.16.2",
     "bcryptjs": "^3.0.2",
     "circular-natal-horoscope-js": "^1.1.0",
@@ -32,7 +36,6 @@
     "cors": "^2.8.5",
     "dotenv": "^17.2.2",
     "express": "^5.1.0",
-    "express-rate-limit": "^8.1.0",
     "firebase-admin": "^13.6.1",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
@@ -40,12 +43,20 @@
     "multer": "^2.0.2",
     "multer-storage-cloudinary": "^4.0.0",
     "node-cron": "^4.2.1",
-    "nodemailer": "^7.0.6",
-    "nodemon": "^3.1.10",
+    "nodemailer": "^11.1.0",
     "openai": "^6.0.1",
     "prisma": "^6.16.2",
+    "socket.io": "^4.8.4",
     "stripe": "^18.5.0",
-    "swagger-jsdoc": "^6.2.8",
     "swagger-ui-express": "^5.0.1"
+  },
+  "engines": {
+    "node": ">=20.6"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.1",
+    "nodemon": "^3.1.10"
   }
 }

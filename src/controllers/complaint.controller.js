@@ -1,9 +1,10 @@
 import prisma from "../prisma/client.js";
+import { parsePagination, pageMeta } from "../utils/pagination.util.js";
+import { auditLog } from "../utils/audit.util.js";
 import {
   successResponse,
   errorResponse,
   notFoundResponse,
-  unauthorizedResponse,
   forbiddenResponse,
   validationErrorResponse,
 } from "../utils/response.util.js";
@@ -75,12 +76,20 @@ export const createComplaint = async (req, res) => {
  */
 export const getAllComplaints = async (req, res) => {
   try {
-    const complaints = await prisma.complaint.findMany({
-      select: safeComplaintSelect,
-      orderBy: { createdAt: "desc" },
-    });
+    const pg = parsePagination(req.query);
+    const where = req.query.status ? { status: String(req.query.status) } : {};
+    const [complaints, total] = await Promise.all([
+      prisma.complaint.findMany({
+        where,
+        select: safeComplaintSelect,
+        orderBy: { createdAt: "desc" },
+        skip: pg.skip,
+        take: pg.take,
+      }),
+      prisma.complaint.count({ where }),
+    ]);
 
-    return successResponse(res, complaints, "Complaints fetched successfully");
+    return res.status(200).json({ success: true, message: "Complaints fetched successfully", data: complaints, meta: pageMeta(pg, total) });
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to fetch complaints");
@@ -118,7 +127,6 @@ export const getUserComplaints = async (req, res) => {
  */
 export const getComplaintById = async (req, res) => {
   try {
-    const auth = req.user;
     const { id } = req.params;
 
     const complaint = await prisma.complaint.findUnique({
@@ -129,8 +137,8 @@ export const getComplaintById = async (req, res) => {
     if (!complaint) return notFoundResponse(res, "Complaint not found");
 
     // allow owner or admin
-    const isOwner = complaint.user && complaint.user.id === auth.userId;
-    const isAdmin = auth.role && auth.role === "ADMIN";
+    const isOwner = complaint.user && req.userId && complaint.user.id === req.userId;
+    const isAdmin = Boolean(req.admin && ["ADMIN", "SUPPORT"].includes(req.admin.role));
     if (!isOwner && !isAdmin) return forbiddenResponse(res, "Access denied");
 
     return successResponse(res, complaint, "Complaint fetched successfully");
@@ -146,7 +154,6 @@ export const getComplaintById = async (req, res) => {
  */
 export const updateComplaint = async (req, res) => {
   try {
-    const auth = req.user;
     const { id } = req.params;
     const { subject, description } = req.body || {};
 
@@ -158,7 +165,7 @@ export const updateComplaint = async (req, res) => {
     if (!complaint) return notFoundResponse(res, "Complaint not found");
 
     // only owner allowed to update content (not status)
-    if (complaint.userId !== auth.userId)
+    if (complaint.userId !== req.userId)
       return forbiddenResponse(res, "Access denied");
 
     const data = {};
@@ -197,12 +204,9 @@ export const updateComplaint = async (req, res) => {
  */
 export const changeComplaintStatus = async (req, res) => {
   try {
-    const auth = req.user;
     const { id } = req.params;
     const { status } = req.body || {};
 
-    if (!auth || !auth.role || auth.role !== "ADMIN")
-      return forbiddenResponse(res, "Access denied");
 
     const allowedStatuses = ["Pending", "In Progress", "Resolved", "Rejected"];
     if (!status || !allowedStatuses.includes(status)) {
@@ -226,6 +230,7 @@ export const changeComplaintStatus = async (req, res) => {
       select: safeComplaintSelect,
     });
 
+    auditLog(req, "COMPLAINT_STATUS_CHANGED", `${id} → ${status}`);
     return successResponse(
       res,
       updated,
@@ -243,7 +248,6 @@ export const changeComplaintStatus = async (req, res) => {
  */
 export const deleteComplaint = async (req, res) => {
   try {
-    const auth = req.user;
     const { id } = req.params;
 
     const complaint = await prisma.complaint.findUnique({
@@ -253,8 +257,8 @@ export const deleteComplaint = async (req, res) => {
 
     if (!complaint) return notFoundResponse(res, "Complaint not found");
 
-    const isOwner = complaint.userId === auth.userId;
-    const isAdmin = auth.role && auth.role === "ADMIN";
+    const isOwner = req.userId && complaint.userId === req.userId;
+    const isAdmin = Boolean(req.admin && ["ADMIN", "SUPPORT"].includes(req.admin.role));
 
     if (!isOwner && !isAdmin) return forbiddenResponse(res, "Access denied");
 

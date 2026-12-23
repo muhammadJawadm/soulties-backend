@@ -17,12 +17,11 @@ const allowedDocumentMimeTypes = [
 const fileFilter = (_req, file, cb) => {
   const { mimetype } = file;
 
-  const isImage = mimetype.startsWith("image/");
+  const isImage = mimetype.startsWith("image/") && mimetype !== "image/svg+xml";
   const isAudio = mimetype.startsWith("audio/");
   const isDocument = allowedDocumentMimeTypes.includes(mimetype);
 
   if (isImage || isAudio || isDocument) {
-    console.log("Incoming MIME:", mimetype);
     return cb(null, true);
   }
 
@@ -34,7 +33,7 @@ const fileFilter = (_req, file, cb) => {
 // -----------------------------
 // Cloudinary Storage Config
 // -----------------------------
-const imageFormats = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif", "tiff", "svg"];
+const imageFormats = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "avif", "tiff"];
 const audioFormats = ["mp3", "mp4", "wav", "ogg", "webm", "aac", "m4a", "mpeg"];
 
 const storage = new CloudinaryStorage({

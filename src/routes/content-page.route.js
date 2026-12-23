@@ -6,7 +6,7 @@ import {
   updateContentPage,
   deleteContentPage,
 } from "../controllers/content-page.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
@@ -14,9 +14,9 @@ const router = express.Router();
 router.get("/", getAllContentPages);
 router.get("/:type", getContentPageByType);
 
-// Admin Protected
-router.post("/", authenticate, createContentPage);
-router.patch("/:type", authenticate, updateContentPage);
-router.delete("/:type", authenticate, deleteContentPage);
+// Content team
+router.post("/", authenticateAdmin(ROLES.CONTENT), createContentPage);
+router.patch("/:type", authenticateAdmin(ROLES.CONTENT), updateContentPage);
+router.delete("/:type", authenticateAdmin(ROLES.CONTENT), deleteContentPage);
 
 export default router;

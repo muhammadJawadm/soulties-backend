@@ -3,14 +3,11 @@ import {
   getPrivacyPolicy,
   createOrUpdatePrivacyPolicy,
 } from "../controllers/privacy-policy.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
 router.get("/", getPrivacyPolicy);
-
-// Admin Protected
-router.post("/", authenticate, createOrUpdatePrivacyPolicy);
+router.post("/", authenticateAdmin(ROLES.CONTENT), createOrUpdatePrivacyPolicy);
 
 export default router;

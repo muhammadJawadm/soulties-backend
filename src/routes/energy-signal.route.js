@@ -2,19 +2,21 @@ import express from "express";
 import {
   getMyEnergySignals,
   getEnergySignalById,
+  createEnergySignal,
   deleteEnergySignal,
   deleteAllMyEnergySignals,
-  createEnergySignal,
+  getSignalTypes,
 } from "../controllers/energy-signal.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser } from "../middlewares/auth.middlewares.js";
+import { requireVerified } from "../middlewares/verified.middleware.js";
 
 const router = express.Router();
 
-// Protected routes
-router.get("/", authenticate, getMyEnergySignals);
-router.post("/", authenticate, createEnergySignal);
-router.get("/:id", authenticate, getEnergySignalById);
-router.delete("/:id", authenticate, deleteEnergySignal);
-router.delete("/", authenticate, deleteAllMyEnergySignals);
+router.get("/", authenticateUser, getMyEnergySignals);
+router.get("/types", authenticateUser, getSignalTypes);
+router.post("/", authenticateUser, requireVerified, createEnergySignal);
+router.get("/:id", authenticateUser, getEnergySignalById);
+router.delete("/:id", authenticateUser, deleteEnergySignal);
+router.delete("/", authenticateUser, deleteAllMyEnergySignals);
 
 export default router;

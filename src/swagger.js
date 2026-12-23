@@ -1,4 +1,6 @@
 import swaggerUi from "swagger-ui-express";
+import env from "./config/env.js";
+import { additionalPaths, additionalTags } from "./swagger.additions.js";
 
 // Swagger definition
 const swaggerSpec = {
@@ -8,7 +10,13 @@ const swaggerSpec = {
     version: "1.0",
     description: "Manually defined API documentation for all routes",
   },
-  servers: [{ url: "http://localhost:4000/v1/api" }],
+  servers: [{ url: `/v${env.APP_VERSION}/api` }],
+  tags: additionalTags,
+  components: {
+    securitySchemes: {
+      bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT", description: "User access token (members) or admin access token (back office)" },
+    },
+  },
   paths: {
     // Auth
     "/auth/register": {
@@ -495,88 +503,6 @@ const swaggerSpec = {
           200: { description: "Verification code resent" },
           400: { description: "Validation error" },
           404: { description: "User not found" },
-        },
-      },
-    },
-    "/auth/otp/verify": {
-      post: {
-        summary: "Verify OTP for a user",
-        tags: ["Auth"],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  userId: { type: "string" },
-                  code: { type: "string" },
-                  purpose: { type: "string" },
-                },
-                required: ["userId", "code", "purpose"],
-              },
-            },
-          },
-        },
-        responses: {
-          200: { description: "OTP verified successfully" },
-          400: { description: "Validation error" },
-          401: { description: "Invalid or expired OTP" },
-        },
-      },
-    },
-
-    // Users
-    "/users": {
-      get: {
-        summary: "Get all users",
-        tags: ["User"],
-        responses: {
-          200: {
-            description: "List of users fetched successfully",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "array",
-                  items: {
-                    type: "object",
-                    properties: {
-                      id: { type: "string" },
-                      fullName: { type: "string" },
-                      email: { type: "string" },
-                      phoneNumber: { type: "string" },
-                      createdAt: { type: "string", format: "date-time" },
-                      updatedAt: { type: "string", format: "date-time" },
-                      profile: {
-                        type: "object",
-                        properties: {
-                          gender: { type: "string" },
-                          dateOfBirth: { type: "string", format: "date" },
-                          country: { type: "string" },
-                          profileImage: { type: "string" },
-                          bio: { type: "string" },
-                        },
-                      },
-                      subscription: {
-                        type: "object",
-                        properties: {
-                          plan: {
-                            type: "object",
-                            properties: {
-                              name: { type: "string" },
-                              price: { type: "number" },
-                            },
-                          },
-                          billingCycle: { type: "string" },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-          500: { description: "Failed to fetch users" },
         },
       },
     },
@@ -2066,6 +1992,9 @@ const swaggerSpec = {
     },
   },
 };
+
+// Newer/changed endpoints take precedence over the older hand-written entries above
+Object.assign(swaggerSpec.paths, additionalPaths);
 
 export const setupSwagger = (app) => {
   app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));

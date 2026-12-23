@@ -1,379 +1,254 @@
 import prisma from "../prisma/client.js";
-import Stripe from "stripe";
+import env from "../config/env.js";
+import { getStripe } from "../utils/stripe.util.js";
+import { parsePagination, pageMeta } from "../utils/pagination.util.js";
+import { tierKeyForPlan, TIERS } from "../config/tiers.config.js";
+import { isSubscriptionActive } from "../services/tier.service.js";
+import { notifyUser } from "../services/notify.service.js";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
-  apiVersion: "2022-11-15",
-});
+const fail = (res, status, error) => res.status(status).json({ success: false, error, message: error });
+
+/** Stripe moved current_period_end onto subscription items in newer API versions — support both. */
+const periodEnd = (sub) => {
+  const ts = sub.current_period_end ?? sub.items?.data?.[0]?.current_period_end;
+  return ts ? new Date(ts * 1000) : null;
+};
 
 /**
- * POST /subscriptions/checkout
+ * POST /subscription/checkout
  * Body: { planId }
- * Creates a Stripe checkout session for the user
+ * Creates a Stripe Checkout session for the signed-in user.
  */
 export const createCheckoutSession = async (req, res) => {
-  console.log("[checkout] Session creation started. Body:", req.body);
-
   try {
-    const { planId } = req.body;
+    const stripe = getStripe();
+    if (!stripe) return fail(res, 503, "Payments are not configured");
 
-    if (!planId) {
-      return res.status(400).json({ error: "planId is required" });
-    }
+    const { planId } = req.body || {};
+    if (!planId || typeof planId !== "string") return fail(res, 400, "planId is required");
 
-    const plan = await prisma.subscriptionPlan.findUnique({
-      where: { id: planId },
-    });
+    const plan = await prisma.subscriptionPlan.findUnique({ where: { id: planId } });
+    if (!plan) return fail(res, 404, "Plan not found");
+    if (!plan.stripePriceId) return fail(res, 400, "stripePriceId not set for this plan");
 
-    if (!plan) {
-      console.warn("[checkout] Plan not found for planId:", planId);
-      return res.status(404).json({ error: "Plan not found" });
-    }
-
-    if (!plan.stripePriceId) {
-      console.warn("[checkout] stripePriceId not set for plan:", planId);
-      return res
-        .status(400)
-        .json({ error: "stripePriceId not set for this plan" });
-    }
+    const base = env.FRONTEND_URL;
+    if (!base) return fail(res, 503, "FRONTEND_URL is not configured");
 
     const user = req.user;
+    const existing = await prisma.subscription.findUnique({ where: { userId: user.id } });
+    if (isSubscriptionActive(existing) && existing.planId === plan.id && !existing.cancelAtPeriodEnd)
+      return fail(res, 409, "You are already subscribed to this plan");
 
-    if (!user?.email) {
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-
-    console.log(`[checkout] Creating Stripe session for user ${user.id}, plan ${plan.id}, price ${plan.stripePriceId}`);
-
-    // Create Stripe Checkout Session
     const session = await stripe.checkout.sessions.create({
       customer_email: user.email,
+      client_reference_id: user.id,
       payment_method_types: ["card"],
-      line_items: [
-        {
-          price: plan.stripePriceId,
-          quantity: 1,
-        },
-      ],
+      line_items: [{ price: plan.stripePriceId, quantity: 1 }],
       mode: "subscription",
-      success_url: `${process.env.FRONTEND_URL}/subscription-success?session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${process.env.FRONTEND_URL}/subscription-cancel`,
-      metadata: {
-        userId: user.id,
-        planId: plan.id,
-      },
+      success_url: `${base}/subscription-success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${base}/subscription-cancel`,
+      metadata: { userId: user.id, planId: plan.id },
+      subscription_data: { metadata: { userId: user.id, planId: plan.id } },
     });
 
-    console.log("[checkout] Session created:", session.id);
-
-    return res.status(200).json({
-      message: "Checkout session created",
-      session,
-    });
+    return res.status(200).json({ success: true, message: "Checkout session created", session, url: session.url });
   } catch (err) {
-    console.error("[checkout] createCheckoutSession error:", err);
-    return res.status(500).json({ error: "Failed to create checkout session" });
+    console.error("[checkout] createCheckoutSession error:", err.message);
+    return fail(res, 500, "Failed to create checkout session");
   }
 };
 
+/** Maps a Stripe subscription status to ours. Access continues while trialing / in grace (past_due). */
+const mapStatus = (stripeStatus) => {
+  if (["active", "trialing", "past_due"].includes(stripeStatus)) return "ACTIVE";
+  if (stripeStatus === "canceled") return "CANCELLED";
+  return "INACTIVE";
+};
+
+const syncFromStripeSubscription = async (userId, planId, stripeSub) => {
+  const data = {
+    planId,
+    planStatus: mapStatus(stripeSub.status),
+    expirationDate: periodEnd(stripeSub),
+    stripeSubscriptionId: stripeSub.id,
+    cancelAtPeriodEnd: Boolean(stripeSub.cancel_at_period_end),
+  };
+  await prisma.subscription.upsert({ where: { userId }, update: data, create: { userId, ...data } });
+};
 
 /**
- * POST /subscriptions/webhook
- * Stripe webhook listener (subscription events)
+ * POST /subscription/webhook  (raw body is mounted in app.js BEFORE express.json)
  */
 export const stripeWebhook = async (req, res) => {
-  const sig = req.headers["stripe-signature"];
-  let event;
+  const stripe = getStripe();
+  if (!stripe || !env.STRIPE_WEBHOOK_SECRET) return res.status(503).send("Webhook not configured");
 
+  let event;
   try {
-    event = stripe.webhooks.constructEvent(
-      req.body,
-      sig,
-      process.env.STRIPE_WEBHOOK_SECRET
-    );
+    event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], env.STRIPE_WEBHOOK_SECRET);
   } catch (err) {
     console.error("[webhook] Signature verification failed:", err.message);
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
-  console.log(`[webhook] Received event: ${event.type}`);
+  try {
+    const data = event.data.object;
+    switch (event.type) {
+      case "checkout.session.completed": {
+        if (data.mode !== "subscription" || !data.subscription) break;
+        const stripeSub = await stripe.subscriptions.retrieve(data.subscription);
+        const priceId = stripeSub.items.data[0].price.id;
 
-  const data = event.data.object;
-
-  switch (event.type) {
-    case "checkout.session.completed": {
-      const stripeSubscriptionId = data.subscription;
-      const customerEmail = data.customer_email;
-
-      console.log(`[webhook] checkout.session.completed — email: ${customerEmail}, stripeSubscriptionId: ${stripeSubscriptionId}`);
-
-      const user = await prisma.user.findUnique({
-        where: { email: customerEmail },
-      });
-
-      if (!user) {
-        console.error(`[webhook] No user found for email: ${customerEmail}`);
+        // Prefer the metadata we set at checkout; fall back to client_reference_id / email
+        const userId =
+          data.metadata?.userId ||
+          data.client_reference_id ||
+          (data.customer_email
+            ? (await prisma.user.findFirst({ where: { email: { equals: data.customer_email, mode: "insensitive" } }, select: { id: true } }))?.id
+            : null);
+        if (!userId) {
+          console.error("[webhook] checkout.session.completed: no user could be resolved");
+          break;
+        }
+        const plan =
+          (data.metadata?.planId && (await prisma.subscriptionPlan.findUnique({ where: { id: data.metadata.planId } }))) ||
+          (await prisma.subscriptionPlan.findFirst({ where: { stripePriceId: priceId } }));
+        if (!plan) {
+          console.error(`[webhook] No plan for stripePriceId ${priceId}`);
+          break;
+        }
+        await syncFromStripeSubscription(userId, plan.id, stripeSub);
+        notifyUser(userId, {
+          title: "Welcome to " + plan.name + " ✨",
+          message: "Your subscription is active. Enjoy deeper cosmic insights.",
+          event: "subscription_active",
+        });
         break;
       }
 
-      console.log(`[webhook] Found user: ${user.id}`);
-
-      let stripeSubscription;
-      try {
-        stripeSubscription = await stripe.subscriptions.retrieve(stripeSubscriptionId);
-      } catch (err) {
-        console.error(`[webhook] Failed to retrieve Stripe subscription ${stripeSubscriptionId}:`, err.message);
+      case "customer.subscription.updated": {
+        const sub = await prisma.subscription.findFirst({ where: { stripeSubscriptionId: data.id } });
+        if (!sub) break;
+        // Plan changes done in the Stripe portal
+        const priceId = data.items?.data?.[0]?.price?.id;
+        const plan = priceId ? await prisma.subscriptionPlan.findFirst({ where: { stripePriceId: priceId } }) : null;
+        await syncFromStripeSubscription(sub.userId, plan?.id ?? sub.planId, data);
         break;
       }
 
-      const priceId = stripeSubscription.items.data[0].price.id;
-      console.log(`[webhook] Stripe price ID: ${priceId}`);
-
-      const plan = await prisma.subscriptionPlan.findFirst({
-        where: { stripePriceId: priceId },
-      });
-
-      if (!plan) {
-        console.error(`[webhook] No subscription plan found for stripePriceId: ${priceId}`);
+      case "invoice.payment_failed": {
+        // Stripe retries and moves the subscription to past_due → unpaid/canceled;
+        // the subscription.updated / deleted events are the source of truth. Just tell the user.
+        const subId = data.subscription || data.parent?.subscription_details?.subscription;
+        const sub = subId ? await prisma.subscription.findFirst({ where: { stripeSubscriptionId: subId } }) : null;
+        if (sub)
+          notifyUser(sub.userId, {
+            title: "Payment failed",
+            message: "We could not process your payment. Please update your payment method.",
+            event: "payment_failed",
+          });
         break;
       }
 
-      console.log(`[webhook] Matched plan: ${plan.id} (${plan.name})`);
-
-      const expirationDate = new Date(stripeSubscription.current_period_end * 1000);
-
-      try {
-        await prisma.subscription.upsert({
-          where: { userId: user.id },
-          update: {
-            planId: plan.id,
-            planStatus: "ACTIVE",
-            expirationDate,
-            stripeSubscriptionId,  
-          },
-          create: {
-            userId: user.id,
-            planId: plan.id,
-            planStatus: "ACTIVE",
-            expirationDate,
-            stripeSubscriptionId,
-          },
-        });
-        console.log(`[webhook] Subscription upserted successfully for user: ${user.id}`);
-      } catch (err) {
-        console.error(`[webhook] Failed to upsert subscription for user ${user.id}:`, err);
+      case "customer.subscription.deleted": {
+        const sub = await prisma.subscription.findFirst({ where: { stripeSubscriptionId: data.id } });
+        if (sub) await prisma.subscription.update({ where: { id: sub.id }, data: { planStatus: "CANCELLED", cancelAtPeriodEnd: false } });
+        break;
       }
 
-      break;
+      default:
+        break;
     }
-
-    case "customer.subscription.updated": {
-      const stripeSubscriptionId = data.id;
-      const status = data.status; // "active" | "past_due" | "canceled" etc.
-      const expirationDate = new Date(data.current_period_end * 1000);
-
-      console.log(`[webhook] customer.subscription.updated — stripeSubscriptionId: ${stripeSubscriptionId}, status: ${status}`);
-
-      try {
-        const sub = await prisma.subscription.findFirst({
-          where: { stripeSubscriptionId },
-        });
-
-        if (sub) {
-          await prisma.subscription.update({
-            where: { id: sub.id },
-            data: {
-              planStatus: status === "active" ? "ACTIVE" : "INACTIVE",
-              expirationDate,
-            },
-          });
-          console.log(`[webhook] Subscription updated for stripeSubscriptionId: ${stripeSubscriptionId}`);
-        } else {
-          console.warn(`[webhook] No DB subscription found for stripeSubscriptionId: ${stripeSubscriptionId}`);
-        }
-      } catch (err) {
-        console.error(`[webhook] Failed to update subscription for ${stripeSubscriptionId}:`, err);
-      }
-
-      break;
-    }
-
-    case "invoice.payment_failed": {
-      const stripeSubscriptionId = data.subscription;
-      console.log(`[webhook] invoice.payment_failed — stripeSubscriptionId: ${stripeSubscriptionId}`);
-
-      try {
-        const sub = await prisma.subscription.findFirst({
-          where: { stripeSubscriptionId },
-        });
-
-        if (sub) {
-          await prisma.subscription.update({
-            where: { id: sub.id },
-            data: { planStatus: "INACTIVE" },
-          });
-          console.log(`[webhook] Marked subscription INACTIVE for stripeSubscriptionId: ${stripeSubscriptionId}`);
-        } else {
-          console.warn(`[webhook] No DB subscription found for stripeSubscriptionId: ${stripeSubscriptionId}`);
-        }
-      } catch (err) {
-        console.error(`[webhook] Failed to handle payment_failed for ${stripeSubscriptionId}:`, err);
-      }
-
-      break;
-    }
-
-    case "customer.subscription.deleted": {
-      const stripeSubscriptionId = data.id;
-      console.log(`[webhook] customer.subscription.deleted — stripeSubscriptionId: ${stripeSubscriptionId}`);
-
-      try {
-        const sub = await prisma.subscription.findFirst({
-          where: { stripeSubscriptionId },
-        });
-
-        if (sub) {
-          await prisma.subscription.update({
-            where: { id: sub.id },
-            data: { planStatus: "CANCELLED" },
-          });
-          console.log(`[webhook] Marked subscription CANCELLED for stripeSubscriptionId: ${stripeSubscriptionId}`);
-        }
-      } catch (err) {
-        console.error(`[webhook] Failed to handle subscription.deleted for ${stripeSubscriptionId}:`, err);
-      }
-
-      break;
-    }
-
-    default:
-      console.log(`[webhook] Unhandled event type: ${event.type}`);
+  } catch (err) {
+    // Return 500 so Stripe retries transient failures
+    console.error(`[webhook] Failed handling ${event.type}:`, err.message);
+    return res.status(500).json({ received: false });
   }
-
-  res.status(200).json({ received: true });
+  return res.status(200).json({ received: true });
 };
 
 /**
- * GET /subscriptions/current
+ * GET /subscription/current
  */
 export const getCurrentSubscription = async (req, res) => {
   try {
-    const auth = req.user;
-    console.log(`[currentSubs] Fetching for user: ${auth.id}`);
-
     const subscription = await prisma.subscription.findUnique({
-      where: { userId: auth.id },
+      where: { userId: req.userId },
       select: {
         id: true,
         planStatus: true,
         expirationDate: true,
         stripeSubscriptionId: true,
-        plan: {
-          select: {
-            id: true,
-            name: true,
-            price: true,
-            features: true,
-          },
-        },
+        cancelAtPeriodEnd: true,
+        plan: { select: { id: true, name: true, price: true, features: true } },
       },
     });
-
-    if (!subscription) {
-      console.log(`[currentSubs] No subscription record found for user: ${auth.id}`);
-      return res.status(404).json({ error: "No active subscription found" });
-    }
-
-    if (subscription.planStatus !== "ACTIVE") {
-      console.log(`[currentSubs] Subscription found but status is: ${subscription.planStatus}`);
-      return res.status(404).json({ error: "No active subscription found" });
-    }
-
-    console.log(`[currentSubs] Active subscription found for user: ${auth.id}`);
-    return res.status(200).json({ subscription });
+    if (!isSubscriptionActive(subscription)) return fail(res, 404, "No active subscription found");
+    const tier = TIERS[tierKeyForPlan(subscription.plan)];
+    return res.status(200).json({ success: true, subscription, tier: tier.key });
   } catch (err) {
-    console.error("[currentSubs] getCurrentSubscription error:", err);
-    return res.status(500).json({ error: "Failed to fetch subscription" });
+    console.error("[currentSubs] error:", err.message);
+    return fail(res, 500, "Failed to fetch subscription");
   }
 };
 
 /**
- * PATCH /subscriptions/cancel
+ * PATCH /subscription/cancel — cancels at the end of the paid period (access continues until then)
  */
 export const cancelSubscription = async (req, res) => {
   try {
-    const auth = req.user;
-    console.log(`[cancelSubs] Cancel requested for user: ${auth.id}`);
+    const stripe = getStripe();
+    if (!stripe) return fail(res, 503, "Payments are not configured");
 
-    const existing = await prisma.subscription.findUnique({
-      where: { userId: auth.id },
-    });
+    const existing = await prisma.subscription.findUnique({ where: { userId: req.userId } });
+    if (!existing) return fail(res, 404, "No subscription found");
+    if (!existing.stripeSubscriptionId) return fail(res, 400, "This subscription cannot be cancelled online");
 
-    if (!existing) {
-      return res.status(404).json({ error: "No subscription found" });
-    }
-
-    if (!existing.stripeSubscriptionId) {
-      console.error(`[cancelSubs] stripeSubscriptionId missing for subscription: ${existing.id}`);
-      return res.status(500).json({ error: "Stripe subscription ID not found — cannot cancel" });
-    }
-
-    console.log(`[cancelSubs] Cancelling Stripe subscription: ${existing.stripeSubscriptionId}`);
-
-    await stripe.subscriptions.update(existing.stripeSubscriptionId, {
-      cancel_at_period_end: true,
-    });
-
+    await stripe.subscriptions.update(existing.stripeSubscriptionId, { cancel_at_period_end: true });
     const updated = await prisma.subscription.update({
-      where: { userId: auth.id },
-      data: { planStatus: "CANCELLED" },
+      where: { userId: req.userId },
+      data: { cancelAtPeriodEnd: true },
     });
-
-    console.log(`[cancelSubs] Subscription cancelled for user: ${auth.id}`);
-    return res.status(200).json({ message: "Subscription cancelled", updated });
+    return res.status(200).json({
+      success: true,
+      message: "Subscription will end at the close of the current billing period",
+      updated,
+    });
   } catch (err) {
-    console.error("[cancelSubs] cancelSubscription error:", err);
-    return res.status(500).json({ error: "Failed to cancel subscription" });
+    console.error("[cancelSubs] error:", err.message);
+    return fail(res, 500, "Failed to cancel subscription");
   }
 };
 
 /**
- * GET /subscriptions/all
- * Admin-only: Get all subscriptions in the system
+ * GET /subscription/all — admin staff
  */
 export const getAllSubscriptions = async (req, res) => {
   try {
-    const subscriptions = await prisma.subscription.findMany({
-      select: {
-        id: true,
-        planStatus: true,
-        expirationDate: true,
-        stripeSubscriptionId: true,
-        user: {
-          select: {
-            id: true,
-            email: true,
-            profile: {
-              select: { fullName: true },
-            },
-          },
+    const pg = parsePagination(req.query);
+    const [subscriptions, total] = await Promise.all([
+      prisma.subscription.findMany({
+        select: {
+          id: true,
+          planStatus: true,
+          expirationDate: true,
+          stripeSubscriptionId: true,
+          cancelAtPeriodEnd: true,
+          user: { select: { id: true, email: true, profile: { select: { fullName: true } } } },
+          plan: { select: { id: true, name: true, price: true, features: true } },
+          price: true,
+          nextBilling: true,
+          billingCycle: true,
         },
-        plan: {
-          select: {
-            id: true,
-            name: true,
-            price: true,
-            features: true,
-          },
-        },
-        price: true,
-        nextBilling: true,
-        billingCycle: true,
-      },
-    });
-
-    return res.status(200).json({ subscriptions });
+        orderBy: { expirationDate: "desc" },
+        skip: pg.skip,
+        take: pg.take,
+      }),
+      prisma.subscription.count(),
+    ]);
+    return res.status(200).json({ success: true, subscriptions, meta: pageMeta(pg, total) });
   } catch (err) {
-    console.error("[allSubs] getAllSubscriptions error:", err);
-    return res.status(500).json({ error: "Failed to fetch subscriptions" });
+    console.error("[allSubs] error:", err.message);
+    return fail(res, 500, "Failed to fetch subscriptions");
   }
 };

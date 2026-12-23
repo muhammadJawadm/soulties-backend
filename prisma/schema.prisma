@@ -109,6 +109,36 @@ enum AdminRole {
   EDITOR
 }
 
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+}
+
+enum VerificationStatus {
+  UNVERIFIED
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ReportReason {
+  FAKE_PROFILE
+  HARASSMENT
+  INAPPROPRIATE_CONTENT
+  SPAM
+  UNDERAGE
+  SAFETY_CONCERN
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  REVIEWING
+  RESOLVED
+  DISMISSED
+}
+
 enum NotificationTarget {
   ALL_USERS
   SUBSCRIPTION_TIER
@@ -127,7 +157,9 @@ model UserToken {
   expiresAt DateTime
   isValid   Boolean   @default(true)
 
-  userId String @unique
+  userAgent String?
+
+  userId String
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, type])
@@ -140,9 +172,12 @@ model OtpVerification {
   createdAt DateTime @default(now())
   expiresAt DateTime
   isUsed    Boolean  @default(false)
+  attempts  Int      @default(0)
 
-  userId String @unique
+  userId String
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, purpose])
 }
 
 //////////////////////////////
@@ -159,6 +194,12 @@ model User {
   firebaseUid String?      @unique
   question    String?
 
+  status              UserStatus         @default(ACTIVE)
+  isPhoneVerified     Boolean            @default(false)
+  verificationStatus  VerificationStatus @default(UNVERIFIED)
+  tokenVersion        Int                @default(0)
+  lastActiveAt        DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -169,8 +210,8 @@ model User {
   privacySettings     PrivacySettings?
   country             String?
   Lifestyle           Lifestyle?
-  UserToken           UserToken?
-  OtpVerification     OtpVerification?
+  UserToken           UserToken[]
+  OtpVerification     OtpVerification[]
 
   // Relations
   matches                  Match[]                   @relation("UserMatches")
@@ -196,6 +237,18 @@ model User {
   // Safety & Moderation
   blockedUsers             Block[]                   @relation("BlockedBy")
   blockedBy                Block[]                   @relation("BlockedUser")
+
+  reportsFiled             UserReport[]              @relation("ReportsFiled")
+  reportsReceived          UserReport[]              @relation("ReportsReceived")
+  verificationRequests     VerificationRequest[]
+  deviceTokens             DeviceToken[]
+  events                   UserEvent[]               @relation("UserEvents")
+  dailyPulls               DailyPull[]               @relation("DailyPullOwner")
+  pulledIn                 DailyPull[]               @relation("DailyPullTarget")
+  media                    Media[]
+
+  @@index([status])
+  @@index([lastActiveAt])
 }
 
 model UserProfile {
@@ -213,6 +266,11 @@ model UserProfile {
 
   timeOfBirth      String?
   locationOfBirth  String?
+  birthLatitude    Float?
+  birthLongitude   Float?
+  birthTimezone    String?
+  latitude         Float?
+  longitude        Float?
   location         String?
   country          String?
   profileImage     String?
@@ -252,6 +310,10 @@ model AstrologicalProfile {
   forMeToThrive   String?
   whatICanProvide String?
 
+  // Full deterministic chart (all planets, houses, ascendant) — used for tiered insights
+  chart           Json?
+  chartComputedAt DateTime?
+
   userId String @unique
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
@@ -268,7 +330,9 @@ model Preferences {
   // Production Matching Preferences
   minAge             Int?                @default(18)
   maxAge             Int?                @default(100)
-  maxDistance        Int?                @default(50) // in km
+  maxDistance        Int?                // in km; null = anywhere (only applied when both users share coordinates)
+  interestedIn       String[]            // genders the user wants to see; empty = everyone
+  astroFocus         String?             // premium filter: "sun" | "moon" | "rising" | "venus" | "mars"
 
   userId String @unique
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -378,9 +442,14 @@ model Chat {
   receiverId String
   message    String
   timestamp  DateTime @default(now())
+  isRead     Boolean  @default(false)
+  readAt     DateTime?
 
   sender   User @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
   receiver User @relation("ReceivedMessages", fields: [receiverId], references: [id], onDelete: Cascade)
+
+  @@index([senderId, receiverId, timestamp])
+  @@index([receiverId, isRead])
 }
 
 model EnergySignal {
@@ -395,6 +464,9 @@ model EnergySignal {
   receiver   User   @relation("ReceivedSignals", fields: [receiverId], references: [id], onDelete: Cascade)
 
   acknowledged Boolean @default(false)
+
+  @@index([receiverId, createdAt])
+  @@index([senderId, receiverId])
 }
 
 //////////////////////////////
@@ -410,6 +482,7 @@ model Match {
   generatedAt            DateTime @default(now())
   isPerfect              Boolean  @default(false)
   status                 String   @default("PENDING") // PENDING, CONNECTED
+  connectedAt            DateTime?
 
   userId String
   user   User   @relation("UserMatches", fields: [userId], references: [id], onDelete: Cascade)
@@ -472,6 +545,7 @@ model Subscription {
   planStatus           String    @default("ACTIVE") // ACTIVE | INACTIVE | CANCELLED
   expirationDate       DateTime?
   stripeSubscriptionId String?   // Stripe subscription ID (e.g. sub_xxx)
+  cancelAtPeriodEnd    Boolean   @default(false)
 }
 
 //////////////////////////////
@@ -580,6 +654,9 @@ model Media {
   fileType   String
   publicId   String?
   uploadedAt DateTime @default(now())
+
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id], onDelete: SetNull)
 }
 
 //////////////////////////////
@@ -659,4 +736,112 @@ model AdminAuditLog {
   admin   Admin  @relation(fields: [adminId], references: [id], onDelete: Cascade)
 
   @@index([adminId, action])
+}
+
+
+//////////////////////////////
+// DAILY MAGNETIC PULLS (3-5 highlighted connections per user per day)
+//////////////////////////////
+
+model DailyPull {
+  id        String   @id @default(uuid())
+  date      DateTime @db.Date
+  rank      Int
+  score     Int
+  createdAt DateTime @default(now())
+  seenAt    DateTime?
+
+  userId String
+  user   User   @relation("DailyPullOwner", fields: [userId], references: [id], onDelete: Cascade)
+
+  targetUserId String
+  target       User   @relation("DailyPullTarget", fields: [targetUserId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, targetUserId, date])
+  @@index([userId, date])
+}
+
+//////////////////////////////
+// SAFETY & MODERATION
+//////////////////////////////
+
+model UserReport {
+  id          String       @id @default(uuid())
+  reason      ReportReason
+  details     String?
+  status      ReportStatus @default(OPEN)
+  resolution  String?
+  createdAt   DateTime     @default(now())
+  resolvedAt  DateTime?
+  resolvedBy  String?
+
+  reporterId String
+  reporter   User   @relation("ReportsFiled", fields: [reporterId], references: [id], onDelete: Cascade)
+
+  reportedUserId String
+  reportedUser   User   @relation("ReportsReceived", fields: [reportedUserId], references: [id], onDelete: Cascade)
+
+  @@unique([reporterId, reportedUserId, reason])
+  @@index([reportedUserId, status])
+  @@index([status, createdAt])
+}
+
+model VerificationRequest {
+  id         String             @id @default(uuid())
+  imageUrl   String
+  status     VerificationStatus @default(PENDING)
+  note       String?
+  createdAt  DateTime           @default(now())
+  reviewedAt DateTime?
+  reviewedBy String?
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  @@index([status, createdAt])
+}
+
+//////////////////////////////
+// PUSH NOTIFICATIONS
+//////////////////////////////
+
+model DeviceToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  platform  String   // ios | android
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+//////////////////////////////
+// ANALYTICS EVENTS & RUNTIME CONFIG
+//////////////////////////////
+
+// Append-only interaction log. Foundation for engagement scoring and future ML.
+model UserEvent {
+  id           String   @id @default(uuid())
+  type         String
+  targetUserId String?
+  metadata     Json?
+  createdAt    DateTime @default(now())
+
+  userId String
+  user   User   @relation("UserEvents", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+}
+
+// Editable runtime configuration (e.g. matching weights) — no redeploy needed.
+model AppConfig {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+  updatedBy String?
 }

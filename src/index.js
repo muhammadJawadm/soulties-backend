@@ -1,17 +1,34 @@
-// Load environment variables from .env. This must be the first import:
-// ES module imports are hoisted, so modules such as jobs/astrology.cron.js
-// read process.env while they are being imported, before any code below runs.
-import "dotenv/config";
-import app from "./app.js";
+// env.js loads .env itself, so configuration is ready before any other module reads it.
+import http from "http";
+import env, { assertEnv } from "./config/env.js";
+import app, { BASE_PATH } from "./app.js";
+import prisma from "./prisma/client.js";
+import { initSockets } from "./sockets/index.js";
+import startAstrologyCrons from "./jobs/astrology.cron.js";
 
-const APP_VERSION = process.env.APP_VERSION || "1.0";
-const PORT = process.env.PORT || 4000;
+assertEnv();
 
-// Define base API path
-const BASE_PATH = `/v${APP_VERSION}/api`;
+const server = http.createServer(app);
+initSockets(server);
+const jobs = startAstrologyCrons();
 
-app.listen(PORT, () => {
-  console.log(
-    `Server v${APP_VERSION} is running on http://localhost:${PORT}${BASE_PATH}`
-  );
+server.listen(env.PORT, () => {
+  console.log(`Server v${env.APP_VERSION} is running on http://localhost:${env.PORT}${BASE_PATH} (${env.NODE_ENV})`);
 });
+
+// Graceful shutdown: stop accepting work, let in-flight requests finish, close the DB pool
+let closing = false;
+const shutdown = async (signal) => {
+  if (closing) return;
+  closing = true;
+  console.log(`${signal} received, shutting down...`);
+  jobs.forEach((j) => j.stop());
+  server.close(async () => {
+    await prisma.$disconnect().catch(() => {});
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10000).unref();
+};
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", reason));

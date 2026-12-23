@@ -7,16 +7,16 @@ import {
   connectWithResponse,
   revealCandidateProfile,
 } from "../controllers/match.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser } from "../middlewares/auth.middlewares.js";
+import { requireVerified } from "../middlewares/verified.middleware.js";
 
 const router = express.Router();
 
-// Protected routes
-router.get("/", authenticate, getUserMatches);
-router.get("/reveal/:candidateId", authenticate, revealCandidateProfile);
-router.get("/:matchId", authenticate, getMatchById);
-router.get("/suggestions/list", authenticate, getCompatibilitySuggestions);
-router.post("/generate", authenticate, generateMatches);
-router.post("/connect", authenticate, connectWithResponse);
+router.get("/", authenticateUser, getUserMatches);
+router.get("/suggestions/list", authenticateUser, getCompatibilitySuggestions);
+router.get("/reveal/:candidateId", authenticateUser, revealCandidateProfile);
+router.get("/:matchId", authenticateUser, getMatchById);
+router.post("/generate", authenticateUser, generateMatches);
+router.post("/connect", authenticateUser, requireVerified, connectWithResponse);
 
 export default router;

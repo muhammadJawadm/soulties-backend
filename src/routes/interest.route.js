@@ -9,22 +9,19 @@ import {
   addUserInterest,
   removeUserInterest,
 } from "../controllers/interest.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
 router.get("/", getAllInterests);
 router.get("/:id", getInterestById);
 
-// Admin (protected, later role check can be added)
-router.post("/", createInterest);
-router.patch("/:id", authenticate, updateInterest);
-router.delete("/:id", authenticate, deleteInterest);
+router.post("/", authenticateAdmin(ROLES.CONTENT), createInterest);
+router.patch("/:id", authenticateAdmin(ROLES.CONTENT), updateInterest);
+router.delete("/:id", authenticateAdmin(ROLES.CONTENT), deleteInterest);
 
-// User self-interest management
-router.get("/me/list", authenticate, getUserInterests);
-router.post("/me/add", authenticate, addUserInterest);
-router.post("/me/remove", authenticate, removeUserInterest);
+router.get("/me/list", authenticateUser, getUserInterests);
+router.post("/me/add", authenticateUser, addUserInterest);
+router.post("/me/remove", authenticateUser, removeUserInterest);
 
 export default router;

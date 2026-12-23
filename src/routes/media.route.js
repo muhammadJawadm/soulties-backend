@@ -7,7 +7,7 @@ import {
   getMediaByIdHandler,
 } from "../controllers/media.controller.js";
 
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticate, authenticateUser } from "../middlewares/auth.middlewares.js";
 import { mediaUpload } from "../utils/cloudinary.util.js";
 
 const router = express.Router();
@@ -30,9 +30,10 @@ const handleUpload = (req, res, next) => {
   });
 };
 
-router.post("/", authenticate, handleUpload, createMediaHandler);
-router.get("/", getAllMediaHandler);
-router.get("/:id", getMediaByIdHandler);
-router.delete("/:id", deleteMediaHandler);
+// Uploads belong to the signed-in user; admins can see/remove any upload
+router.post("/", authenticateUser, handleUpload, createMediaHandler);
+router.get("/", authenticate, getAllMediaHandler);
+router.get("/:id", authenticate, getMediaByIdHandler);
+router.delete("/:id", authenticate, deleteMediaHandler);
 
 export default router;
