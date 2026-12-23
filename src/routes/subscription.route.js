@@ -1,28 +1,19 @@
 import express from "express";
 import {
   createCheckoutSession,
-  stripeWebhook,
   getCurrentSubscription,
   cancelSubscription,
   getAllSubscriptions,
 } from "../controllers/subscription.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
+// NOTE: POST /subscription/webhook is mounted directly in app.js with a raw body parser,
+// before express.json(), because Stripe signature verification needs the untouched bytes.
 const router = express.Router();
 
-// Admin route to get all subscriptions
-router.get("/all", authenticate, getAllSubscriptions);
-
-// Protected
-router.post("/checkout", authenticate, createCheckoutSession);
-router.get("/current", authenticate, getCurrentSubscription);
-router.patch("/cancel", authenticate, cancelSubscription);
-
-// Stripe webhook
-router.post(
-  "/webhook",
-  express.raw({ type: "application/json" }),
-  stripeWebhook
-);
+router.get("/all", authenticateAdmin(ROLES.STAFF), getAllSubscriptions);
+router.post("/checkout", authenticateUser, createCheckoutSession);
+router.get("/current", authenticateUser, getCurrentSubscription);
+router.patch("/cancel", authenticateUser, cancelSubscription);
 
 export default router;

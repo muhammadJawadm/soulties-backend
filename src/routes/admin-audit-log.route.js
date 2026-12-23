@@ -2,24 +2,13 @@ import express from "express";
 import {
   getAllAuditLogs,
   getAuditLogById,
-  deleteAuditLog,
-  deleteAllAuditLogs,
 } from "../controllers/admin-audit-log.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-/**
- * @swagger
- * tags:
- *   name: AuditLogs
- *   description: Admin audit logs management
- */
-
-// Protected
-router.get("/", authenticate, getAllAuditLogs); 
-router.get("/:id", authenticate, getAuditLogById);
-router.delete("/:id", authenticate, deleteAuditLog);
-router.delete("/", authenticate, deleteAllAuditLogs);
+// Read-only: the audit trail cannot be deleted through the API
+router.get("/", authenticateAdmin(ROLES.SUPER), getAllAuditLogs);
+router.get("/:id", authenticateAdmin(ROLES.SUPER), getAuditLogById);
 
 export default router;

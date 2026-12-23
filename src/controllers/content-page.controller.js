@@ -66,7 +66,6 @@ export const getContentPageByType = async (req, res) => {
  */
 export const createContentPage = async (req, res) => {
   try {
-    const auth = req.admin;
     const { type, content, version, isActive = true } = req.body || {};
     const errors = [];
     if (!type) errors.push({ field: "type", message: "Type is required" });
@@ -81,7 +80,7 @@ export const createContentPage = async (req, res) => {
         content,
         version,
         isActive,
-        adminId: auth.adminId || null,
+        adminId: req.adminId || null,
       },
       select: {
         id: true,
@@ -107,7 +106,6 @@ export const createContentPage = async (req, res) => {
  */
 export const updateContentPage = async (req, res) => {
   try {
-    const auth = req.admin;
     const { type } = req.params;
     const { title, content, version, isActive } = req.body || {};
 
@@ -121,7 +119,7 @@ export const updateContentPage = async (req, res) => {
         ...(content !== undefined && { content }),
         ...(version !== undefined && { version }),
         ...(isActive !== undefined && { isActive }),
-        adminId: auth?.adminId || null,
+        adminId: req.adminId || null,
       },
       select: {
         id: true,

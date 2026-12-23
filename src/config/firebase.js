@@ -1,7 +1,4 @@
 import admin from "firebase-admin";
-import dotenv from "dotenv";
-
-dotenv.config();
 
 const firebaseConfig = {
   projectId: process.env.FIREBASE_PROJECT_ID,
@@ -9,14 +6,12 @@ const firebaseConfig = {
   privateKey: process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, "\n"),
 };
 
-if (!admin.apps.length) {
+if (!admin.apps.length && firebaseConfig.privateKey) {
   try {
-    admin.initializeApp({
-      credential: admin.credential.cert(firebaseConfig),
-    });
+    admin.initializeApp({ credential: admin.credential.cert(firebaseConfig) });
     console.log("🔥 Firebase Admin initialized successfully");
   } catch (error) {
-    console.error("❌ Firebase Admin initialization error:", error);
+    console.error("❌ Firebase Admin initialization error:", error.message);
   }
 }
 

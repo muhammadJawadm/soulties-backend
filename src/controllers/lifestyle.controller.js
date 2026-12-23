@@ -19,7 +19,6 @@ export const getMyLifestyle = async (req, res) => {
         hobbies: { select: { id: true, name: true } },
         interests: { select: { id: true, name: true } },
         activities: { select: { id: true, name: true } },
-        user: { select: { id: true, fullName: true, email: true } },
       },
     });
 

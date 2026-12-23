@@ -8,21 +8,21 @@ import {
   changeComplaintStatus,
   deleteComplaint,
 } from "../controllers/complaint.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticate, authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public routes (if you want complaints creation to be protected, keep authenticate)
-router.post("/", authenticate, createComplaint);
+// Signed-in users
+router.post("/", authenticateUser, createComplaint);
+router.get("/me", authenticateUser, getUserComplaints);
+router.patch("/:id", authenticateUser, updateComplaint);
 
-// Protected user routes
-router.get("/me", authenticate, getUserComplaints);
+// Owner (user) or support staff — ownership is checked in the controller
 router.get("/:id", authenticate, getComplaintById);
-router.patch("/:id", authenticate, updateComplaint);
 router.delete("/:id", authenticate, deleteComplaint);
 
-// Admin-only routes (authenticate + admin check inside controller)
-router.get("/", authenticate, getAllComplaints);
-router.patch("/:id/status", authenticate, changeComplaintStatus);
+// Support team
+router.get("/", authenticateAdmin(ROLES.SUPPORT), getAllComplaints);
+router.patch("/:id/status", authenticateAdmin(ROLES.SUPPORT), changeComplaintStatus);
 
 export default router;

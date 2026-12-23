@@ -5,16 +5,15 @@ import {
   getFeedbackById,
   deleteFeedback,
 } from "../controllers/feedback.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// User can submit feedback
-router.post("/", authenticate, createFeedback);
+router.post("/", authenticateUser, createFeedback);
 
-// Admin endpoints (restrict with role check if needed)
-router.get("/", authenticate, getAllFeedback);
-router.get("/:id", authenticate, getFeedbackById);
-router.delete("/:id", authenticate, deleteFeedback);
+// Support team
+router.get("/", authenticateAdmin(ROLES.SUPPORT), getAllFeedback);
+router.get("/:id", authenticateAdmin(ROLES.SUPPORT), getFeedbackById);
+router.delete("/:id", authenticateAdmin(ROLES.SUPPORT), deleteFeedback);
 
 export default router;

@@ -1,39 +1,49 @@
 import prisma from "../prisma/client.js";
-import bcrypt from "bcryptjs";
+import { hashPassword, comparePassword } from "../utils/password.util.js";
+import { AdminRole } from "@prisma/client";
 import {
   successResponse,
   errorResponse,
   notFoundResponse,
   unauthorizedResponse,
+  forbiddenResponse,
   validationErrorResponse,
 } from "../utils/response.util.js";
+import { isEmail, normalizeEmail, passwordError, isNonEmptyString } from "../utils/validators.util.js";
+import { parsePagination, pageMeta } from "../utils/pagination.util.js";
+import { auditLog } from "../utils/audit.util.js";
+
+const adminSelect = {
+  id: true,
+  fullName: true,
+  email: true,
+  role: true,
+  createdAt: true,
+  updatedAt: true,
+  profile: { select: { bio: true, avatar: true, phone: true, address: true, country: true } },
+};
+
+const isLastSuperAdmin = async (id) => {
+  const supers = await prisma.admin.findMany({ where: { role: "ADMIN" }, select: { id: true } });
+  return supers.length === 1 && supers[0].id === id;
+};
 
 /**
- * Get all admins (protected, only super admins)
+ * Get all admins (ADMIN role only)
  */
-export const getAllAdmins = async (_req, res) => {
+export const getAllAdmins = async (req, res) => {
   try {
-    const admins = await prisma.admin.findMany({
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        role: true,
-        createdAt: true,
-        updatedAt: true,
-        profile: {
-          select: {
-            bio: true,
-            avatar: true,
-            phone: true,
-            country: true,
-          },
-        },
-      },
-      orderBy: { createdAt: "desc" },
+    const pg = parsePagination(req.query);
+    const [admins, total] = await Promise.all([
+      prisma.admin.findMany({ select: adminSelect, orderBy: { createdAt: "desc" }, skip: pg.skip, take: pg.take }),
+      prisma.admin.count(),
+    ]);
+    return res.status(200).json({
+      success: true,
+      message: "Admins fetched successfully",
+      data: admins,
+      meta: pageMeta(pg, total),
     });
-
-    return successResponse(res, admins, "Admins fetched successfully");
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to fetch admins");
@@ -45,28 +55,7 @@ export const getAllAdmins = async (_req, res) => {
  */
 export const getAuthAdminProfile = async (req, res) => {
   try {
-    const auth = req.user;
-    const admin = await prisma.admin.findUnique({
-      where: { id: auth.adminId },
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        role: true,
-        createdAt: true,
-        updatedAt: true,
-        profile: {
-          select: {
-            bio: true,
-            avatar: true,
-            phone: true,
-            address: true,
-            country: true,
-          },
-        },
-      },
-    });
-
+    const admin = await prisma.admin.findUnique({ where: { id: req.adminId }, select: adminSelect });
     if (!admin) return notFoundResponse(res, "Admin not found");
     return successResponse(res, admin, "Profile fetched successfully");
   } catch (err) {
@@ -76,52 +65,37 @@ export const getAuthAdminProfile = async (req, res) => {
 };
 
 /**
- * Create new admin (protected, only super admin can do this)
+ * Create new admin (ADMIN role only)
  */
 export const createAdmin = async (req, res) => {
   try {
     const { fullName, email, password, role, phone } = req.body || {};
     const errors = [];
-    if (!fullName)
-      errors.push({ field: "fullName", message: "Full name is required" });
-    if (!email) errors.push({ field: "email", message: "Email is required" });
-    if (!password)
-      errors.push({ field: "password", message: "Password is required" });
-    if (!role) errors.push({ field: "role", message: "Role is required" });
+    if (!isNonEmptyString(fullName, 100)) errors.push({ field: "fullName", message: "Full name is required" });
+    if (!isEmail(email)) errors.push({ field: "email", message: "A valid email is required" });
+    const pwErr = passwordError(password);
+    if (pwErr) errors.push({ field: "password", message: pwErr });
+    if (!Object.values(AdminRole).includes(role))
+      errors.push({ field: "role", message: `Role must be one of: ${Object.values(AdminRole).join(", ")}` });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    const hashed = await bcrypt.hash(password, 10);
+    const normalized = normalizeEmail(email);
+    if (await prisma.admin.findFirst({ where: { email: { equals: normalized, mode: "insensitive" } }, select: { id: true } }))
+      return errorResponse(res, "An admin with this email already exists", 400);
 
     const admin = await prisma.admin.create({
       data: {
-        fullName,
-        email,
-        password: hashed,
+        fullName: fullName.trim(),
+        email: normalized,
+        password: await hashPassword(password),
         role,
-        ...(phone && {
-          profile: {
-            create: { phone },
-          },
-        }),
+        createdBy: req.adminId,
+        ...(phone && { profile: { create: { phone } } }),
       },
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        role: true,
-        createdAt: true,
-        profile: {
-          select: {
-            bio: true,
-            avatar: true,
-            phone: true,
-            country: true,
-          },
-        },
-      },
+      select: adminSelect,
     });
-
-    return successResponse(res, admin, "Admin created successfully");
+    auditLog(req, "ADMIN_CREATED", `${admin.email} (${admin.role})`);
+    return successResponse(res, admin, "Admin created successfully", 201);
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to create admin");
@@ -129,7 +103,7 @@ export const createAdmin = async (req, res) => {
 };
 
 /**
- * Update admin (protected)
+ * Update admin (ADMIN role only)
  */
 export const updateAdmin = async (req, res) => {
   try {
@@ -139,11 +113,26 @@ export const updateAdmin = async (req, res) => {
     const existing = await prisma.admin.findUnique({ where: { id } });
     if (!existing) return notFoundResponse(res, "Admin not found");
 
+    if (role !== undefined) {
+      if (!Object.values(AdminRole).includes(role))
+        return validationErrorResponse(res, [{ field: "role", message: "Invalid role" }]);
+      if (role !== "ADMIN" && existing.role === "ADMIN" && (await isLastSuperAdmin(id)))
+        return forbiddenResponse(res, "Cannot demote the last ADMIN");
+    }
+    if (email !== undefined) {
+      if (!isEmail(email)) return validationErrorResponse(res, [{ field: "email", message: "A valid email is required" }]);
+      const clash = await prisma.admin.findFirst({
+        where: { email: { equals: normalizeEmail(email), mode: "insensitive" }, NOT: { id } },
+        select: { id: true },
+      });
+      if (clash) return errorResponse(res, "Email already in use", 400);
+    }
+
     const admin = await prisma.admin.update({
       where: { id },
       data: {
-        ...(fullName && { fullName }),
-        ...(email && { email }),
+        ...(fullName && { fullName: String(fullName).trim() }),
+        ...(email && { email: normalizeEmail(email) }),
         ...(role && { role }),
         ...(profile && {
           profile: {
@@ -164,23 +153,9 @@ export const updateAdmin = async (req, res) => {
           },
         }),
       },
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        role: true,
-        updatedAt: true,
-        profile: {
-          select: {
-            bio: true,
-            avatar: true,
-            phone: true,
-            country: true,
-          },
-        },
-      },
+      select: adminSelect,
     });
-
+    auditLog(req, "ADMIN_UPDATED", `${admin.email}${role ? ` role=${role}` : ""}`);
     return successResponse(res, admin, "Admin updated successfully");
   } catch (err) {
     console.error(err);
@@ -189,17 +164,20 @@ export const updateAdmin = async (req, res) => {
 };
 
 /**
- * Delete admin (protected)
+ * Delete admin (ADMIN role only; never yourself, never the last ADMIN)
  */
 export const deleteAdmin = async (req, res) => {
   try {
     const { id } = req.params;
+    if (id === req.adminId) return forbiddenResponse(res, "You cannot delete your own account");
 
     const existing = await prisma.admin.findUnique({ where: { id } });
     if (!existing) return notFoundResponse(res, "Admin not found");
+    if (existing.role === "ADMIN" && (await isLastSuperAdmin(id)))
+      return forbiddenResponse(res, "Cannot delete the last ADMIN");
 
     await prisma.admin.delete({ where: { id } });
-
+    auditLog(req, "ADMIN_DELETED", existing.email);
     return successResponse(res, null, "Admin deleted successfully");
   } catch (err) {
     console.error(err);
@@ -208,44 +186,27 @@ export const deleteAdmin = async (req, res) => {
 };
 
 /**
- * Change admin password (protected)
+ * Change own password (any admin)
  */
 export const changeAdminPassword = async (req, res) => {
   try {
     const { oldPassword, newPassword } = req.body || {};
-
-    // 🔹 Validation
     const errors = [];
-    if (!oldPassword)
-      errors.push({
-        field: "oldPassword",
-        message: "Old password is required",
-      });
-    if (!newPassword)
-      errors.push({
-        field: "newPassword",
-        message: "New password is required",
-      });
+    if (!oldPassword) errors.push({ field: "oldPassword", message: "Old password is required" });
+    const pwErr = passwordError(newPassword);
+    if (pwErr) errors.push({ field: "newPassword", message: pwErr });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    // 🔹 Identify admin (set by your `authenticate` middleware)
-    const adminId = req.adminId;
-    if (!adminId) return unauthorizedResponse(res, "Unauthorized");
-
-    const admin = await prisma.admin.findUnique({ where: { id: adminId } });
+    const admin = await prisma.admin.findUnique({ where: { id: req.adminId } });
     if (!admin) return notFoundResponse(res, "Admin not found");
+    if (!(await comparePassword(oldPassword, admin.password)))
+      return unauthorizedResponse(res, "Old password is incorrect");
 
-    // 🔹 Validate old password
-    const valid = await bcrypt.compare(oldPassword, admin.password);
-    if (!valid) return unauthorizedResponse(res, "Old password is incorrect");
-
-    // 🔹 Hash new password
-    const hashed = await bcrypt.hash(newPassword, 10);
     await prisma.admin.update({
-      where: { id: adminId },
-      data: { password: hashed },
+      where: { id: req.adminId },
+      data: { password: await hashPassword(newPassword) },
     });
-
+    auditLog(req, "ADMIN_PASSWORD_CHANGED");
     return successResponse(res, null, "Password changed successfully");
   } catch (err) {
     console.error("ChangeAdminPassword Error:", err);

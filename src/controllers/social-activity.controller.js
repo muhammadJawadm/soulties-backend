@@ -110,13 +110,6 @@ export const getSocialActivityById = async (req, res) => {
         section: true,
         createdAt: true,
         updatedAt: true,
-        user: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-          },
-        },
       },
     });
 

@@ -3,87 +3,50 @@ import {
   errorResponse,
   notFoundResponse,
   successResponse,
-  validationErrorResponse,
 } from "../utils/response.util.js";
+import { sendEnergySignal, ConnectionError, SIGNAL_TYPES } from "../services/connection.service.js";
+import { parsePagination, pageMeta } from "../utils/pagination.util.js";
+import { logEvent, EVENT } from "../utils/events.util.js";
+
+const personSelect = { id: true, profile: { select: { fullName: true, profileImage: true } } };
+const signalSelect = {
+  id: true,
+  type: true,
+  content: true,
+  acknowledged: true,
+  createdAt: true,
+  sender: { select: personSelect },
+  receiver: { select: personSelect },
+};
 
 /**
- * Get all energy signals for current user (protected)
+ * Signals I received (inbox). ?direction=sent returns the ones I sent.
  */
 export const getMyEnergySignals = async (req, res) => {
   try {
-    const auth = req.user;
-
-    const signals = await prisma.energySignal.findMany({
-      where: { receiverId: auth.id },
-      select: {
-        id: true,
-        type: true,
-        content: true,
-        acknowledged: true,
-        createdAt: true,
-        sender: {
-          select: {
-            id: true,
-            profile: {
-              select: {
-                fullName: true,
-              },
-            },
-            email: true,
-          },
-        },
-        receiver: {
-          select: {
-            id: true,
-            profile: {
-              select: {
-                fullName: true,
-              },
-            },
-            email: true,
-          },
-        },
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
-    return successResponse(res, signals, "Energy signals fetched successfully");
+    const pg = parsePagination(req.query);
+    const where = req.query.direction === "sent" ? { senderId: req.userId } : { receiverId: req.userId };
+    const [signals, total] = await Promise.all([
+      prisma.energySignal.findMany({ where, select: signalSelect, orderBy: { createdAt: "desc" }, skip: pg.skip, take: pg.take }),
+      prisma.energySignal.count({ where }),
+    ]);
+    return res.status(200).json({ success: true, message: "Energy signals fetched successfully", data: signals, meta: pageMeta(pg, total) });
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to fetch energy signals");
   }
 };
 
-/**
- * Get single energy signal by ID (protected)
- */
 export const getEnergySignalById = async (req, res) => {
   try {
-    const auth = req.user;
-    const { id } = req.params;
-
     const signal = await prisma.energySignal.findFirst({
-      where: {
-        id,
-        OR: [{ receiverId: auth.id }, { senderId: auth.id }],
-      },
-      select: {
-        id: true,
-        type: true,
-        content: true,
-        acknowledged: true,
-        createdAt: true,
-        sender: {
-          select: { id: true, fullName: true, email: true },
-        },
-        receiver: {
-          select: { id: true, fullName: true, email: true },
-        },
-      },
+      where: { id: req.params.id, OR: [{ receiverId: req.userId }, { senderId: req.userId }] },
+      select: signalSelect,
     });
-
     if (!signal) return notFoundResponse(res, "Energy signal not found");
-
+    if (signal.receiver.id === req.userId && !signal.acknowledged) {
+      logEvent(req.userId, EVENT.SIGNAL_ACKNOWLEDGED, { targetUserId: signal.sender.id });
+    }
     return successResponse(res, signal, "Energy signal fetched successfully");
   } catch (err) {
     console.error(err);
@@ -91,24 +54,14 @@ export const getEnergySignalById = async (req, res) => {
   }
 };
 
-/**
- * Delete single energy signal (protected)
- */
 export const deleteEnergySignal = async (req, res) => {
   try {
-    const auth = req.user;
-    const { id } = req.params;
-
     const existing = await prisma.energySignal.findFirst({
-      where: {
-        id,
-        OR: [{ receiverId: auth.id }, { senderId: auth.id }],
-      },
+      where: { id: req.params.id, OR: [{ receiverId: req.userId }, { senderId: req.userId }] },
+      select: { id: true },
     });
     if (!existing) return notFoundResponse(res, "Energy signal not found");
-
-    await prisma.energySignal.delete({ where: { id } });
-
+    await prisma.energySignal.delete({ where: { id: existing.id } });
     return successResponse(res, null, "Energy signal deleted successfully");
   } catch (err) {
     console.error(err);
@@ -116,24 +69,12 @@ export const deleteEnergySignal = async (req, res) => {
   }
 };
 
-/**
- * Delete all energy signals for current user (protected)
- */
 export const deleteAllMyEnergySignals = async (req, res) => {
   try {
-    const auth = req.user;
-
     await prisma.energySignal.deleteMany({
-      where: {
-        OR: [{ receiverId: auth.id }, { senderId: auth.id }],
-      },
+      where: { OR: [{ receiverId: req.userId }, { senderId: req.userId }] },
     });
-
-    return successResponse(
-      res,
-      null,
-      "All energy signals deleted successfully",
-    );
+    return successResponse(res, null, "All energy signals deleted successfully");
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to delete energy signals");
@@ -141,100 +82,25 @@ export const deleteAllMyEnergySignals = async (req, res) => {
 };
 
 /**
- * Send an energy signal (Like/Connect)
- * If mutual, create match
+ * Send an energy signal (a song, word, reflection or like).
+ * If the other person has already signalled you, chat unlocks instantly.
+ * Body: { receiverId, type: LIKE|SONG|WORD|REFLECTION, content }
  */
 export const createEnergySignal = async (req, res) => {
   try {
-    const auth = req.user;
-    const { receiverId, type, content } = req.body;
-
-    if (!receiverId)
-      return validationErrorResponse(res, [
-        { field: "receiverId", message: "Receiver ID required" },
-      ]);
-    if (receiverId === auth.id)
-      return errorResponse(res, "Cannot signal yourself", 400);
-
-    // Check if already signaled
-    const existing = await prisma.energySignal.findFirst({
-      where: {
-        senderId: auth.id,
-        receiverId: receiverId,
-        type: type || "Like",
-      },
-    });
-
-    if (existing) return errorResponse(res, "Signal already sent", 400);
-
-    // Create Signal
-    const newSignal = await prisma.energySignal.create({
-      data: {
-        senderId: auth.id,
-        receiverId,
-        type: type || "Like",
-        content: content || "",
-      },
-    });
-
-    // Check for reverse signal (Mutual Like)
-    const reverseSignal = await prisma.energySignal.findFirst({
-      where: {
-        senderId: receiverId,
-        receiverId: auth.id,
-      },
-    });
-
-    let isMatch = false;
-    if (reverseSignal) {
-      isMatch = true;
-
-      // Get compatibility score if available
-      const suggestion = await prisma.compatibilitySuggestion.findUnique({
-        where: {
-          userId_suggestedUserId: {
-            userId: auth.id,
-            suggestedUserId: receiverId,
-          },
-        },
-      });
-
-      const score = suggestion?.percentage || 70;
-
-      // Create Mutual Matches
-      await prisma.$transaction([
-        prisma.match.create({
-          data: {
-            userId: auth.id,
-            matchedUserId: receiverId,
-            score: score,
-            description: suggestion?.description || "Mutual Energy Signal",
-            isPerfect: score >= 90,
-          },
-        }),
-        // Match for Them -> Me
-        prisma.match.create({
-          data: {
-            userId: receiverId,
-            matchedUserId: auth.id,
-            score: score,
-            description: suggestion?.description || "Mutual Energy Signal",
-            isPerfect: score >= 90,
-          },
-        }),
-      ]);
-    }
-
+    const { receiverId, type, content } = req.body || {};
+    const { signal, connected } = await sendEnergySignal(req.userId, receiverId, { type, content });
     return successResponse(
       res,
-      { signal: newSignal, isMatch },
-      isMatch ? "It's a Match!" : "Energy signal sent",
+      { signal, isMatch: connected, connected, chatUnlocked: connected },
+      connected ? "It's a Match! Chat is unlocked" : "Energy signal sent",
+      201
     );
   } catch (err) {
+    if (err instanceof ConnectionError) return errorResponse(res, err.message, err.status);
     console.error(err);
-    if (err.code === "P2002") {
-      return errorResponse(res, "Signal already sent", 400);
-    }
     return errorResponse(res, "Failed to send energy signal");
   }
 };
+
+export const getSignalTypes = (_req, res) => successResponse(res, SIGNAL_TYPES, "Signal types fetched");

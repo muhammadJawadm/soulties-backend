@@ -11,6 +11,7 @@ pnpm-debug.log*
 .env.development.local
 .env.test.local
 .env.production.local
+!.env.example
 
 # Prisma
 /generated/prisma/
@@ -49,8 +50,12 @@ tsconfig.tsbuildinfo
 # Other files
 bun.lockb
 bun.lock
-package-lock.json
+# NOTE: package-lock.json is committed on purpose (reproducible installs)
 
 # Certificates & keys
 soul-ties.pem
-*.pem
+*.pem
+
+# Local scratch
+_*.mjs
+*.tmp

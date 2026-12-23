@@ -1,5 +1,6 @@
 import prisma from "../prisma/client.js";
-import Stripe from "stripe";
+import { getStripe } from "../utils/stripe.util.js";
+import { auditLog } from "../utils/audit.util.js";
 import {
   successResponse,
   errorResponse,
@@ -7,7 +8,17 @@ import {
   validationErrorResponse,
 } from "../utils/response.util.js";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+// Resolved lazily so the API boots (and plans can be read) without Stripe credentials
+const stripe = new Proxy(
+  {},
+  {
+    get: (_t, prop) => {
+      const client = getStripe();
+      if (!client) throw new Error("Stripe is not configured");
+      return client[prop];
+    },
+  }
+);
 
 // Safe select for SubscriptionPlan
 const subscriptionPlanSelect = {
@@ -113,14 +124,16 @@ export const updateSubscriptionPlan = async (req, res) => {
     if (!plan) return notFoundResponse(res, "Subscription plan not found");
 
     // Update Stripe product
-    await stripe.products.update(plan.stripeProductId, {
-      name: name || plan.name,
-      description: description || plan.description,
-    });
+    if (plan.stripeProductId) {
+      await stripe.products.update(plan.stripeProductId, {
+        name: name || plan.name,
+        description: description || plan.description,
+      });
+    }
 
     // If price changed, create a new Stripe price
     let stripePriceId = plan.stripePriceId;
-    if (price && price !== plan.price) {
+    if (price && plan.stripeProductId && String(price) !== String(plan.price)) {
       const newPrice = await stripe.prices.create({
         unit_amount: Math.round(price * 100),
         currency: "usd",
@@ -132,7 +145,7 @@ export const updateSubscriptionPlan = async (req, res) => {
 
     const updated = await prisma.subscriptionPlan.update({
       where: { id },
-      data: { name, description, price, features, stripePriceId },
+      data: { name, description, price: price !== undefined ? String(price) : undefined, features, stripePriceId },
       select: subscriptionPlanSelect,
     });
 
@@ -157,7 +170,7 @@ export const deleteSubscriptionPlan = async (req, res) => {
     if (!plan) return notFoundResponse(res, "Subscription plan not found");
 
     // Archive product in Stripe
-    await stripe.products.update(plan.stripeProductId, { active: false });
+    if (plan.stripeProductId) await stripe.products.update(plan.stripeProductId, { active: false });
 
     await prisma.subscriptionPlan.delete({ where: { id } });
 
@@ -165,5 +178,41 @@ export const deleteSubscriptionPlan = async (req, res) => {
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to delete subscription plan");
+  }
+};
+
+/**
+ * Create the Stripe product + price for a plan that has none yet (e.g. the seeded tiers).
+ * POST /subscription-plan/:id/sync-stripe
+ */
+export const syncPlanWithStripe = async (req, res) => {
+  try {
+    const plan = await prisma.subscriptionPlan.findUnique({ where: { id: req.params.id } });
+    if (!plan) return notFoundResponse(res, "Subscription plan not found");
+    if (plan.stripeProductId && plan.stripePriceId)
+      return successResponse(res, plan, "Plan is already linked to Stripe");
+    const amount = Math.round(parseFloat(plan.price) * 100);
+    if (!Number.isFinite(amount) || amount <= 0)
+      return validationErrorResponse(res, [{ field: "price", message: "Plan needs a valid price" }]);
+
+    const product = plan.stripeProductId
+      ? { id: plan.stripeProductId }
+      : await stripe.products.create({ name: plan.name, description: plan.description || undefined });
+    const stripePrice = await stripe.prices.create({
+      unit_amount: amount,
+      currency: "usd",
+      recurring: { interval: "month", interval_count: parseInt(plan.duration) || 1 },
+      product: product.id,
+    });
+    const updated = await prisma.subscriptionPlan.update({
+      where: { id: plan.id },
+      data: { stripeProductId: product.id, stripePriceId: stripePrice.id },
+      select: subscriptionPlanSelect,
+    });
+    auditLog(req, "PLAN_SYNCED_STRIPE", plan.name);
+    return successResponse(res, updated, "Plan linked to Stripe");
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, "Failed to sync plan with Stripe");
   }
 };
