@@ -21,7 +21,8 @@
     "postinstall": "prisma generate",
     "seed:essentials": "node prisma/seed-essentials.mjs",
     "seed:content": "node prisma/seed-content-pages.js",
-    "lint": "eslint src prisma scripts"
+    "lint": "eslint src prisma scripts",
+    "plans:setup": "node scripts/setup-plans.mjs"
   },
   "keywords": [],
   "author": "",

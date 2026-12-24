@@ -9,6 +9,7 @@ and a role-based admin API.
 | Doc | What's in it |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How matching, tiers, chat unlock, jobs and security work; ML / GenAI readiness |
+| [docs/MOBILE-QUICKSTART.md](docs/MOBILE-QUICKSTART.md) | **Give this to the mobile developers first** — short, screen-by-screen |
 | [docs/API-GUIDE.md](docs/API-GUIDE.md) | **For mobile + admin-panel developers:** every endpoint, request, response and flow |
 | [docs/DEPLOY-EC2.md](docs/DEPLOY-EC2.md) | Step-by-step: run it on one AWS EC2 instance with HTTPS |
 | [docs/CLIENT-DECISIONS.md](docs/CLIENT-DECISIONS.md) | Product assumptions made, and the questions the client should confirm |

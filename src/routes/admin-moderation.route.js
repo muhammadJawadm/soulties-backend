@@ -6,6 +6,7 @@ import {
   clearUserContent,
   listVerifications,
   reviewVerification,
+  verifyEmails,
 } from "../controllers/admin-moderation.controller.js";
 import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
@@ -15,6 +16,7 @@ const support = authenticateAdmin(ROLES.SUPPORT);
 router.get("/reports", support, listReports);
 router.patch("/reports/:id", support, updateReport);
 
+router.post("/verify-email", support, verifyEmails);
 router.patch("/users/:id/status", support, setUserStatus);
 router.post("/users/:id/clear-content", support, clearUserContent);
 

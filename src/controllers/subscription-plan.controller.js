@@ -1,6 +1,8 @@
 import prisma from "../prisma/client.js";
 import { getStripe } from "../utils/stripe.util.js";
 import { auditLog } from "../utils/audit.util.js";
+import { tierKeyForPlan } from "../config/tiers.config.js";
+import { ensureStripeForPlan, PlanSyncError } from "../services/stripePlan.service.js";
 import {
   successResponse,
   errorResponse,
@@ -79,14 +81,16 @@ export const createSubscriptionPlan = async (req, res) => {
 };
 
 /**
- * Get all subscription plans
+ * Get subscription plans. The app only ever sees the purchasable tiers (plans that map to a paid tier),
+ * so leftovers such as old demo plans never appear. The admin panel can pass ?all=true to see every row.
  */
-export const getAllSubscriptionPlans = async (_req, res) => {
+export const getAllSubscriptionPlans = async (req, res) => {
   try {
-    const plans = await prisma.subscriptionPlan.findMany({
+    const rows = await prisma.subscriptionPlan.findMany({
       select: subscriptionPlanSelect,
-      orderBy: { createdAt: "desc" },
+      orderBy: { price: "asc" },
     });
+    const plans = req.query.all === "true" ? rows : rows.filter((p) => tierKeyForPlan(p) !== "FREE");
     return successResponse(res, plans, "Plans fetched successfully");
   } catch (err) {
     console.error(err);
@@ -191,27 +195,17 @@ export const syncPlanWithStripe = async (req, res) => {
     if (!plan) return notFoundResponse(res, "Subscription plan not found");
     if (plan.stripeProductId && plan.stripePriceId)
       return successResponse(res, plan, "Plan is already linked to Stripe");
-    const amount = Math.round(parseFloat(plan.price) * 100);
-    if (!Number.isFinite(amount) || amount <= 0)
-      return validationErrorResponse(res, [{ field: "price", message: "Plan needs a valid price" }]);
 
-    const product = plan.stripeProductId
-      ? { id: plan.stripeProductId }
-      : await stripe.products.create({ name: plan.name, description: plan.description || undefined });
-    const stripePrice = await stripe.prices.create({
-      unit_amount: amount,
-      currency: "usd",
-      recurring: { interval: "month", interval_count: parseInt(plan.duration) || 1 },
-      product: product.id,
-    });
-    const updated = await prisma.subscriptionPlan.update({
-      where: { id: plan.id },
-      data: { stripeProductId: product.id, stripePriceId: stripePrice.id },
-      select: subscriptionPlanSelect,
-    });
+    const updated = await ensureStripeForPlan(plan);
     auditLog(req, "PLAN_SYNCED_STRIPE", plan.name);
-    return successResponse(res, updated, "Plan linked to Stripe");
+    const fresh = await prisma.subscriptionPlan.findUnique({ where: { id: updated.id }, select: subscriptionPlanSelect });
+    return successResponse(res, fresh, "Plan linked to Stripe");
   } catch (err) {
+    if (err instanceof PlanSyncError) {
+      return err.status === 400
+        ? validationErrorResponse(res, [{ field: "price", message: err.message }])
+        : errorResponse(res, err.message, err.status);
+    }
     console.error(err);
     return errorResponse(res, "Failed to sync plan with Stripe");
   }

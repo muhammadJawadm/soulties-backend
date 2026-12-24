@@ -137,6 +137,11 @@ export const additionalPaths = {
   "/admin/moderation/users/{id}/clear-content": {
     post: op("Remove a member's bio / profile image / photos", ["Admin Moderation"], { params: [idParam()], req: body({ bio: s("boolean"), profileImage: s("boolean"), photos: s("boolean") }) }),
   },
+  "/admin/moderation/verify-email": {
+    post: op("Mark emails as verified (support tool / QA accounts). Returns verified, alreadyVerified, notFound", ["Admin Moderation"], {
+      req: body({ emails: { type: "array", items: s(), example: ["tester1@example.com", "tester2@example.com"] } }, ["emails"]),
+    }),
+  },
   "/admin/moderation/verifications": { get: op("Pending verification requests", ["Admin Moderation"], { params: page }) },
   "/admin/moderation/verifications/{id}": {
     patch: op("Approve or reject a verification request", ["Admin Moderation"], { params: [idParam()], req: body({ decision: s("string", { enum: ["APPROVED", "REJECTED"] }), note: s() }, ["decision"]) }),

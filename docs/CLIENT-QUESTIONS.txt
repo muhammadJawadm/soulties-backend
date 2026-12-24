@@ -1,0 +1,160 @@
+SOUL TIES - QUESTIONS FOR THE CLIENT
+=====================================
+
+Please answer the 10 questions below. Each one changes what we build, or is
+needed before the apps can be submitted to the App Store / Google Play.
+
+If we do not receive an answer, we will go ahead with the "We will assume"
+line, so nothing is blocked.
+
+
+-------------------------------------------------------------------------
+1. SUBSCRIPTIONS INSIDE THE APPS
+-------------------------------------------------------------------------
+Apple and Google require their own in-app purchase for subscriptions that
+are sold inside an iOS or Android app.
+
+Question: Will subscriptions be sold inside the mobile apps (this needs the
+store's in-app purchase), or only on the website using Stripe?
+
+We will assume: Stripe checkout only.
+Risk: the App Store may reject the app.
+
+
+-------------------------------------------------------------------------
+2. PRICES AND TIERS
+-------------------------------------------------------------------------
+Question: Are these final?
+   - Freemium            free
+   - Cosmic Alchemist    $11.11
+   - Luminary Lunar      $22.22
+   - Divine Oracle       $33.33
+Is it monthly only, or also yearly? Is there a free trial?
+
+We will assume: monthly only, no free trial.
+
+
+-------------------------------------------------------------------------
+3. WHAT EACH TIER UNLOCKS
+-------------------------------------------------------------------------
+Our proposal:
+   - Freemium          Overall match % plus Sun, Moon and Rising scores.
+   - Cosmic Alchemist  Adds Venus score, match details (love languages,
+                       shared interests) and an AI written insight.
+   - Luminary Lunar    Adds Mars, Sun-Moon and Venus-Mars chemistry, the
+                       other planets, and filters (e.g. "only show Moon
+                       connections that align with mine").
+   - Divine Oracle     Adds house overlays (karmic and destiny insights).
+
+Question: Do you approve this, or what should change?
+
+We will assume: our proposal as written.
+
+
+-------------------------------------------------------------------------
+4. HOW CHAT UNLOCKS
+-------------------------------------------------------------------------
+Today: chat opens when BOTH people have sent each other an "energy signal"
+(a song, a word, a reflection, or an answer to the weekly question).
+
+Question: Is this correct? Can a person decline a signal? Should unanswered
+signals expire (for example after 7 days)?
+
+We will assume: confirmed as described; no decline option; no expiry.
+
+
+-------------------------------------------------------------------------
+5. BIRTH DETAILS AT SIGN-UP
+-------------------------------------------------------------------------
+Birth time and birthplace are needed for the Rising sign and houses.
+
+Question: Are birth time and birthplace mandatory at sign-up? What should we
+do for people who do not know their birth time? (They will have no Rising
+sign and no house overlays.)
+
+We will assume: mandatory, with a clear warning for people who are unsure.
+
+
+-------------------------------------------------------------------------
+6. GENDER AND "WHO I WANT TO SEE"
+-------------------------------------------------------------------------
+Question: Which gender options should the app offer? Is "interested in"
+(which genders a person wants to see) the only matching preference, or is
+there also something like relationship intent?
+
+We will assume: free-text gender, and "interested in" as the only
+preference (plus age range and distance).
+
+
+-------------------------------------------------------------------------
+7. PHONE (SMS) VERIFICATION
+-------------------------------------------------------------------------
+The functional document mentioned phone verification. It needs a paid SMS
+provider.
+
+Question: Do you want SMS verification, or is email verification enough?
+
+We will assume: email verification only.
+
+
+-------------------------------------------------------------------------
+8. HOROSCOPE CONTENT
+-------------------------------------------------------------------------
+Question: Is AI-written horoscope text acceptable, or do you want a licensed
+astrology service or a human astrologer? Is there a budget for that?
+
+We will assume: AI text if an AI key is provided, otherwise simple built-in
+text.
+
+
+-------------------------------------------------------------------------
+9. LEGAL TEXT AND SUPPORT
+-------------------------------------------------------------------------
+The App Store and Google Play will not accept the apps without a privacy
+policy.
+
+Please send us:
+   - the final Terms and Conditions text
+   - the final Privacy Policy text
+   - a support email address
+
+We will assume: placeholder text. This is NOT acceptable for launch.
+
+
+-------------------------------------------------------------------------
+10. MODERATION AND ADMIN TEAM
+-------------------------------------------------------------------------
+Questions:
+   a) Who reviews user reports and the verification selfies, and how fast?
+   b) When 5 different people report the same account, we automatically
+      suspend it until someone reviews it. Is 5 the right number?
+   c) Who gets which admin role?
+         - Full admin (everything)
+         - Content editor (blog, pages, prompts, notifications)
+         - Support (reports, users, complaints, verification)
+
+We will assume: 5 reports, and the three roles above.
+
+
+-------------------------------------------------------------------------
+THREE SMALL THINGS WE ALSO NEED
+-------------------------------------------------------------------------
+A) Stripe return: if Stripe is used inside the app, where should people land
+   after paying - a web page, or a link back into the app (please tell us
+   the app link scheme, e.g. soulties://)?
+
+B) Daily matches: is 5 matches per day right for everyone, or 3 for free
+   members and 5 for paid members?
+
+C) Store accounts: an Apple Developer account and a Google Play Developer
+   account, so the apps can be submitted.
+
+
+-------------------------------------------------------------------------
+NOT NEEDED NOW (can wait until after the first release)
+-------------------------------------------------------------------------
+   - Machine-learning recommendations
+   - Extra dashboard numbers / KPIs
+   - Exact compatibility maths (we use a sensible default that can be tuned
+     later by an astrologer)
+   - Notification preferences / quiet hours
