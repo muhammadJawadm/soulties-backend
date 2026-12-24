@@ -197,3 +197,38 @@ export const reviewVerification = async (req, res) => {
     return errorResponse(res, "Failed to review verification");
   }
 };
+
+/**
+ * Mark emails as verified (support tool: members whose code never arrived, or QA/test accounts).
+ * Body: { emails: ["a@x.com", "b@x.com"] }  (max 50)
+ */
+export const verifyEmails = async (req, res) => {
+  try {
+    const emails = req.body?.emails;
+    if (!Array.isArray(emails) || !emails.length || emails.length > 50 || emails.some((e) => typeof e !== "string" || !e.includes("@")))
+      return validationErrorResponse(res, [{ field: "emails", message: "emails must be an array of 1-50 email addresses" }]);
+
+    const wanted = [...new Set(emails.map((e) => e.trim().toLowerCase()))];
+    const users = await prisma.user.findMany({
+      where: { OR: wanted.map((e) => ({ email: { equals: e, mode: "insensitive" } })) },
+      select: { id: true, email: true, isVerified: true },
+    });
+    const toVerify = users.filter((u) => !u.isVerified);
+    if (toVerify.length) await prisma.user.updateMany({ where: { id: { in: toVerify.map((u) => u.id) } }, data: { isVerified: true } });
+
+    const found = new Set(users.map((u) => u.email.toLowerCase()));
+    auditLog(req, "EMAILS_VERIFIED_BY_ADMIN", toVerify.map((u) => u.email).join(", "));
+    return successResponse(
+      res,
+      {
+        verified: toVerify.map((u) => u.email),
+        alreadyVerified: users.filter((u) => u.isVerified).map((u) => u.email),
+        notFound: wanted.filter((e) => !found.has(e)),
+      },
+      "Emails verified"
+    );
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, "Failed to verify emails");
+  }
+};

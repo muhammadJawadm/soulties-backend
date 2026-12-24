@@ -12,6 +12,8 @@ const swaggerSpec = {
   },
   servers: [{ url: `/v${env.APP_VERSION}/api` }],
   tags: additionalTags,
+  // Authorize once → the token is sent with every request (public endpoints simply ignore it)
+  security: [{ bearerAuth: [] }],
   components: {
     securitySchemes: {
       bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT", description: "User access token (members) or admin access token (back office)" },
@@ -1997,7 +1999,11 @@ const swaggerSpec = {
 Object.assign(swaggerSpec.paths, additionalPaths);
 
 export const setupSwagger = (app) => {
-  app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+  app.use(
+    "/api-docs",
+    swaggerUi.serve,
+    swaggerUi.setup(swaggerSpec, { swaggerOptions: { persistAuthorization: true, docExpansion: "none", tagsSorter: "alpha" } })
+  );
 };
 
 export default swaggerSpec;

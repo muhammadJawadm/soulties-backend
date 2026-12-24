@@ -141,7 +141,7 @@ iOS/Android apps to the same project and send each device's FCM token to `POST /
 1. Dashboard → Developers → Webhooks → **Add endpoint** `https://api.yourdomain.com/v1/api/subscription/webhook`, events:
    `checkout.session.completed`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.payment_failed`.
 2. Copy the signing secret into `STRIPE_WEBHOOK_SECRET`, then `pm2 reload soulties-backend --update-env`.
-3. Log in as the admin (`POST /admin/auth/login`), list `GET /subscription-plan`, then call `POST /subscription-plan/{id}/sync-stripe` once for each of the 3 plans.
+3. Link the plans to Stripe with one command on the server: `npm run plans:setup` (it also adds the 3 real tiers). If the database has leftover demo plans (Free / Silver / Gold) run `npm run plans:setup -- --remove-legacy` to remove the ones nobody subscribed to. (Alternative: admin `POST /subscription-plan/{id}/sync-stripe` per plan.) Checkout fails with 400 until each plan has a `stripePriceId`.
 4. Return page after paying: `FRONTEND_URL/subscription-success` and `/subscription-cancel`. Either host two tiny pages there or tell us your app's deep-link scheme and we change two lines.
 5. Test with `sk_test_…` keys and card `4242 4242 4242 4242` before switching to live keys.
 

@@ -293,7 +293,7 @@ When the app is in the background, rely on push notifications.
 
 | Method & path | Notes |
 |---|---|
-| `GET /subscription-plan` (public) | `[{ id, name, description, price ("11.11"), duration, features:{tier,highlights[]}, stripePriceId }]` — the three paid tiers (Freemium has no plan) |
+| `GET /subscription-plan` (public) | `[{ id, name, description, price ("11.11"), duration, features:{tier,highlights[]}, stripePriceId }]` — only the three paid tiers are returned (Freemium has no plan row; admin panel: `?all=true` shows every row). Ordered cheapest first |
 | `POST /subscription/checkout` | `{ planId }` → `{ session, url }`. **Open `url` in the in-app browser / system browser.** When payment completes the server is notified by Stripe and the tier updates within seconds |
 | `GET /subscription/current` | `{ subscription:{ planStatus, expirationDate, cancelAtPeriodEnd, plan{…} }, tier }`, or `404` if the member is on Freemium |
 | `PATCH /subscription/cancel` | Cancels at the end of the paid period (access continues until `expirationDate`; `cancelAtPeriodEnd: true`) |
@@ -352,6 +352,7 @@ Roles: **ADMIN** (everything) · **EDITOR** (content) · **SUPPORT** (people & s
 | Dashboard | `GET /dashboard/stats` (users, revenue, matches, `matchSuccessRate`, subscriptions, `safety`, …) | ADMIN, EDITOR, SUPPORT |
 | Members | `GET /users?q=&status=&page=` · `GET /users/{id}` (back-office view) | all staff |
 | Moderation | `GET /admin/moderation/reports?status=` · `PATCH /admin/moderation/reports/{id}` `{status, resolution?, userAction?: SUSPEND\|BAN\|REINSTATE}` · `PATCH /admin/moderation/users/{id}/status` `{status, reason?}` · `POST /admin/moderation/users/{id}/clear-content` `{bio?,profileImage?,photos?}` | ADMIN, SUPPORT |
+| Verify emails (support/QA) | `POST /admin/moderation/verify-email` `{ emails: ["a@x.com", ...] }` → `{ verified, alreadyVerified, notFound }` | ADMIN, SUPPORT |
 | Verification | `GET /admin/moderation/verifications` · `PATCH /admin/moderation/verifications/{id}` `{decision: APPROVED\|REJECTED, note?}` | ADMIN, SUPPORT |
 | Support | `GET /complaint` · `PATCH /complaint/{id}/status` · `GET/DELETE /feedback[/{id}]` | ADMIN, SUPPORT |
 | Subscriptions | `GET /subscription/all` (read) · plans: `POST /subscription-plan`, `POST /subscription-plan/{id}/sync-stripe`, `PATCH/DELETE /subscription-plan/{id}` | read: all staff · plans: ADMIN |
