@@ -1,4 +1,5 @@
 import prisma from "../prisma/client.js";
+import { parsePagination } from "../utils/pagination.util.js";
 import {
   successResponse,
   errorResponse,
@@ -11,7 +12,8 @@ import {
  */
 export const getAllAuditLogs = async (req, res) => {
   try {
-    const { adminId, skip = 0, take = 50 } = req.query;
+    const { adminId } = req.query;
+    const pg = parsePagination(req.query);
 
     const logs = await prisma.adminAuditLog.findMany({
       where: adminId ? { adminId } : {},
@@ -26,8 +28,8 @@ export const getAllAuditLogs = async (req, res) => {
         },
       },
       orderBy: { createdAt: "desc" },
-      skip: Number(skip),
-      take: Number(take),
+      skip: pg.skip,
+      take: pg.take,
     });
 
     return successResponse(res, logs, "Audit logs fetched successfully");

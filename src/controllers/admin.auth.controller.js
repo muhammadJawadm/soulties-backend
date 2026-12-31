@@ -1,18 +1,21 @@
+import { hashPassword, comparePassword, DUMMY_HASH } from "../utils/password.util.js";
+import { AdminRole } from "@prisma/client";
 import prisma from "../prisma/client.js";
-import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import {
   successResponse,
   errorResponse,
   unauthorizedResponse,
   validationErrorResponse,
 } from "../utils/response.util.js";
+import {
+  createAdminAccessToken,
+  createAdminRefreshToken,
+  verifyAdminRefreshToken,
+} from "../utils/token.util.js";
+import { isEmail, normalizeEmail, passwordError, isNonEmptyString } from "../utils/validators.util.js";
+import { auditLog } from "../utils/audit.util.js";
 
-const JWT_SECRET = process.env.JWT_SECRET || "supersecret";
-const JWT_EXPIRES = process.env.JWT_EXPIRES || "24h";
-const REFRESH_SECRET = process.env.REFRESH_SECRET || "refreshsecret";
-const REFRESH_TOKEN_EXPIRES_DAYS =
-  process.env.REFRESH_TOKEN_EXPIRES_DAYS || "7d";
+const publicAdmin = (a) => ({ id: a.id, fullName: a.fullName, email: a.email, role: a.role });
 
 /**
  * Admin login
@@ -21,30 +24,26 @@ export const adminLogin = async (req, res) => {
   try {
     const { email, password } = req.body || {};
     const errors = [];
-    if (!email) errors.push({ field: "email", message: "Email is required" });
-    if (!password)
-      errors.push({ field: "password", message: "Password is required" });
+    if (!isNonEmptyString(email, 254)) errors.push({ field: "email", message: "Email is required" });
+    if (!isNonEmptyString(password, 128)) errors.push({ field: "password", message: "Password is required" });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    const admin = await prisma.admin.findUnique({ where: { email } });
-    if (!admin) return unauthorizedResponse(res, "Invalid credentials");
-
-    const valid = await bcrypt.compare(password, admin.password);
-    if (!valid) return unauthorizedResponse(res, "Invalid credentials");
-
-    const accessToken = jwt.sign(
-      { adminId: admin.id, role: "ADMIN" },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES }
-    );
-
-    const refreshToken = jwt.sign({ adminId: admin.id }, REFRESH_SECRET, {
-      expiresIn: REFRESH_TOKEN_EXPIRES_DAYS,
+    const admin = await prisma.admin.findFirst({
+      where: { email: { equals: normalizeEmail(email), mode: "insensitive" } },
     });
+    const valid = await comparePassword(password, admin?.password || DUMMY_HASH);
+    if (!admin || !valid) return unauthorizedResponse(res, "Invalid credentials");
+
+    req.adminId = admin.id;
+    auditLog(req, "ADMIN_LOGIN");
 
     return successResponse(
       res,
-      { accessToken, refreshToken },
+      {
+        accessToken: createAdminAccessToken(admin),
+        refreshToken: createAdminRefreshToken(admin),
+        admin: publicAdmin(admin),
+      },
       "Login successful"
     );
   } catch (err) {
@@ -59,22 +58,18 @@ export const adminLogin = async (req, res) => {
 export const refreshAdminToken = async (req, res) => {
   try {
     const { refreshToken } = req.body || {};
-    if (!refreshToken)
-      return unauthorizedResponse(res, "Refresh token is required");
+    if (!refreshToken) return unauthorizedResponse(res, "Refresh token is required");
 
-    jwt.verify(refreshToken, REFRESH_SECRET, (err, decoded) => {
-      if (err) return unauthorizedResponse(res, "Invalid refresh token");
+    let decoded;
+    try {
+      decoded = verifyAdminRefreshToken(refreshToken);
+    } catch {
+      return unauthorizedResponse(res, "Invalid refresh token");
+    }
+    const admin = await prisma.admin.findUnique({ where: { id: decoded.adminId } });
+    if (!admin) return unauthorizedResponse(res, "Invalid refresh token");
 
-      const accessToken = jwt.sign({ adminId: decoded.adminId }, JWT_SECRET, {
-        expiresIn: JWT_EXPIRES,
-      });
-
-      return successResponse(
-        res,
-        { accessToken },
-        "Token refreshed successfully"
-      );
-    });
+    return successResponse(res, { accessToken: createAdminAccessToken(admin) }, "Token refreshed successfully");
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to refresh token");
@@ -82,60 +77,47 @@ export const refreshAdminToken = async (req, res) => {
 };
 
 /**
- * Admin logout
- * Client should remove access & refresh tokens
+ * Admin logout (stateless tokens — the client discards them)
  */
-export const adminLogout = async (_req, res) => {
-  try {
-    return successResponse(res, null, "Logged out successfully");
-  } catch (err) {
-    console.error(err);
-    return errorResponse(res, "Logout failed");
-  }
-};
+export const adminLogout = async (_req, res) => successResponse(res, null, "Logged out successfully");
 
 /**
- * Admin registration
+ * Admin registration.
+ * Only reachable (see route) when there is no admin yet (first-run bootstrap)
+ * or when called by a signed-in ADMIN. The role of the very first admin is always ADMIN.
  */
 export const adminRegister = async (req, res) => {
   try {
     const { fullName, email, password, role } = req.body || {};
     const errors = [];
-    if (!fullName) errors.push({ field: "fullName", message: "Full name is required" });
-    if (!email) errors.push({ field: "email", message: "Email is required" });
-    if (!password)
-      errors.push({ field: "password", message: "Password is required" });
+    if (!isNonEmptyString(fullName, 100)) errors.push({ field: "fullName", message: "Full name is required" });
+    if (!isEmail(email)) errors.push({ field: "email", message: "A valid email is required" });
+    const pwErr = passwordError(password);
+    if (pwErr) errors.push({ field: "password", message: pwErr });
+    if (role !== undefined && !Object.values(AdminRole).includes(role))
+      errors.push({ field: "role", message: `Role must be one of: ${Object.values(AdminRole).join(", ")}` });
     if (errors.length) return validationErrorResponse(res, errors);
 
-    const existingAdmin = await prisma.admin.findUnique({ where: { email } });
-    if (existingAdmin) return errorResponse(res, "Admin already exists", 400);
+    const normalized = normalizeEmail(email);
+    if (await prisma.admin.findFirst({ where: { email: { equals: normalized, mode: "insensitive" } }, select: { id: true } }))
+      return errorResponse(res, "Admin already exists", 400);
 
-    const hashedPassword = await bcrypt.hash(password, 10);
-
+    const bootstrap = (await prisma.admin.count()) === 0;
     const admin = await prisma.admin.create({
       data: {
-        fullName,
-        email,
-        password: hashedPassword,
-        role: role || "ADMIN",
-        profile: {
-          create: {} // Create an empty profile by default
-        }
+        fullName: fullName.trim(),
+        email: normalized,
+        password: await hashPassword(password),
+        role: bootstrap ? "ADMIN" : role || "EDITOR",
+        createdBy: req.adminId || null,
+        profile: { create: {} },
       },
-      include: {
-        profile: true
-      }
+      include: { profile: true },
     });
+    auditLog(req, "ADMIN_CREATED", `${admin.email} (${admin.role})${bootstrap ? " [bootstrap]" : ""}`);
 
-    // Exclude password
-    const { password: _, ...safeAdmin } = admin;
-
-    return successResponse(
-      res,
-      safeAdmin,
-      "Admin registered successfully",
-      201
-    );
+    const { password: _pw, ...safeAdmin } = admin;
+    return successResponse(res, safeAdmin, "Admin registered successfully", 201);
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Registration failed");
@@ -147,27 +129,13 @@ export const adminRegister = async (req, res) => {
  */
 export const getCurrentAdmin = async (req, res) => {
   try {
-    const adminId = req.adminId;
-    if (!adminId) return unauthorizedResponse(res, "Not authenticated");
-
-    // Fetch admin with profile
     const admin = await prisma.admin.findUnique({
-      where: { id: adminId },
-      include: {
-        profile: true,
-      },
+      where: { id: req.adminId },
+      include: { profile: true },
+      omit: { password: true },
     });
-
     if (!admin) return unauthorizedResponse(res, "Admin not found");
-
-    // Exclude password
-    const { password, ...safeAdmin } = admin;
-
-    return successResponse(
-      res,
-      safeAdmin,
-      "Current admin fetched successfully"
-    );
+    return successResponse(res, admin, "Current admin fetched successfully");
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to fetch current admin");

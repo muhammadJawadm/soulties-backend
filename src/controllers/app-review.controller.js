@@ -3,6 +3,7 @@ import {
   successResponse,
   errorResponse,
   notFoundResponse,
+  forbiddenResponse,
   validationErrorResponse,
 } from "../utils/response.util.js";
 
@@ -20,8 +21,7 @@ export const getAllReviews = async (_req, res) => {
         user: {
           select: {
             id: true,
-            fullName: true,
-            email: true,
+            profile: { select: { fullName: true, profileImage: true } },
           },
         },
       },
@@ -67,13 +67,13 @@ export const createReview = async (req, res) => {
     const auth = req.user;
     const { rating, comment } = req.body || {};
     const errors = [];
-    if (!rating)
-      errors.push({ field: "rating", message: "Rating is required" });
-    if (rating < 1 || rating > 5)
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5)
       errors.push({
         field: "rating",
-        message: "Rating must be between 1 and 5",
+        message: "Rating must be a whole number between 1 and 5",
       });
+    if (comment !== undefined && comment !== null && (typeof comment !== "string" || comment.length > 2000))
+      errors.push({ field: "comment", message: "Comment must be 2000 characters or fewer" });
     if (errors.length) return validationErrorResponse(res, errors);
 
     const review = await prisma.appReview.create({
@@ -110,18 +110,20 @@ export const updateReview = async (req, res) => {
 
     const review = await prisma.appReview.findUnique({ where: { id } });
     if (!review) return notFoundResponse(res, "Review not found");
-    if (review.userId !== auth.userId)
-      return errorResponse(res, "You can only update your own review");
+    if (review.userId !== auth.id)
+      return forbiddenResponse(res, "You can only update your own review");
 
     const updated = await prisma.appReview.update({
       where: { id },
-      data: { rating, comment },
+      data: {
+        ...(Number.isInteger(rating) && rating >= 1 && rating <= 5 && { rating }),
+        ...(typeof comment === "string" && { comment: comment.slice(0, 2000) }),
+      },
       select: {
         id: true,
         rating: true,
         comment: true,
         createdAt: true,
-        updatedAt: true,
       },
     });
 
@@ -142,8 +144,8 @@ export const deleteReview = async (req, res) => {
 
     const review = await prisma.appReview.findUnique({ where: { id } });
     if (!review) return notFoundResponse(res, "Review not found");
-    if (review.userId !== auth.userId)
-      return errorResponse(res, "You can only delete your own review");
+    if (review.userId !== auth.id)
+      return forbiddenResponse(res, "You can only delete your own review");
 
     await prisma.appReview.delete({ where: { id } });
 

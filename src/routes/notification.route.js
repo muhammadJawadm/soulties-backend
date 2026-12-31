@@ -2,19 +2,21 @@ import express from "express";
 import {
   getMyNotifications,
   markAsRead,
+  markAllAsRead,
   sendNotification,
   getAllNotifications,
 } from "../controllers/notification.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// User (protected)
-router.get("/me", authenticate, getMyNotifications);
-router.patch("/me/:id/read", authenticate, markAsRead);
+// User
+router.get("/me", authenticateUser, getMyNotifications);
+router.patch("/me/read-all", authenticateUser, markAllAsRead);
+router.patch("/me/:id/read", authenticateUser, markAsRead);
 
-// Admin (protected)
-router.post("/", authenticate, sendNotification);
-router.get("/", authenticate, getAllNotifications);
+// Admin (content team)
+router.post("/", authenticateAdmin(ROLES.CONTENT), sendNotification);
+router.get("/", authenticateAdmin(ROLES.CONTENT), getAllNotifications);
 
 export default router;

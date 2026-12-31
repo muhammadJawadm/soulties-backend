@@ -9,22 +9,22 @@ import {
   addUserHobby,
   removeUserHobby,
 } from "../controllers/hobby.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
+// Public catalogue
 router.get("/", getAllHobbies);
 router.get("/:id", getHobbyById);
 
-// Protected (Admin-only for now, just authenticate middleware)
-router.post("/", createHobby);
-router.patch("/:id", authenticate, updateHobby);
-router.delete("/:id", authenticate, deleteHobby);
+// Content team
+router.post("/", authenticateAdmin(ROLES.CONTENT), createHobby);
+router.patch("/:id", authenticateAdmin(ROLES.CONTENT), updateHobby);
+router.delete("/:id", authenticateAdmin(ROLES.CONTENT), deleteHobby);
 
-// User Hobby Management
-router.get("/me/list", authenticate, getUserHobbies);
-router.post("/me/add", authenticate, addUserHobby);
-router.post("/me/remove", authenticate, removeUserHobby);
+// The signed-in user's own hobbies
+router.get("/me/list", authenticateUser, getUserHobbies);
+router.post("/me/add", authenticateUser, addUserHobby);
+router.post("/me/remove", authenticateUser, removeUserHobby);
 
 export default router;

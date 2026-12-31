@@ -4,15 +4,12 @@ import {
   deleteMyLifestyle,
   deleteAllLifestyles,
 } from "../controllers/lifestyle.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// User lifestyle
-router.get("/me", authenticate, getMyLifestyle);
-router.delete("/me", authenticate, deleteMyLifestyle);
-
-// Admin route (can be restricted inside middleware/role check)
-router.delete("/all", authenticate, deleteAllLifestyles);
+router.get("/me", authenticateUser, getMyLifestyle);
+router.delete("/me", authenticateUser, deleteMyLifestyle);
+router.delete("/all", authenticateAdmin(ROLES.SUPER), deleteAllLifestyles);
 
 export default router;

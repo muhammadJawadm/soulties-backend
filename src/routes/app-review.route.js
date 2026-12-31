@@ -6,17 +6,17 @@ import {
   updateReview,
   deleteReview,
 } from "../controllers/app-review.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
+// Public (names only — no emails)
 router.get("/", getAllReviews);
 
-// User protected routes
-router.get("/me", authenticate, getMyReviews);
-router.post("/", authenticate, createReview);
-router.patch("/:id", authenticate, updateReview);
-router.delete("/:id", authenticate, deleteReview);
+// Signed-in users
+router.get("/me", authenticateUser, getMyReviews);
+router.post("/", authenticateUser, createReview);
+router.patch("/:id", authenticateUser, updateReview);
+router.delete("/:id", authenticateUser, deleteReview);
 
 export default router;

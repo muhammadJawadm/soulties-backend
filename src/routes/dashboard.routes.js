@@ -1,10 +1,11 @@
 import express from "express";
-import { getDashboardStats } from "../controllers/dashboard.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import {
+  getDashboardStats,
+} from "../controllers/dashboard.controller.js";
+import { authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Protected dashboard endpoint
-router.get("/stats", authenticate, getDashboardStats);
+router.get("/stats", authenticateAdmin(ROLES.STAFF), getDashboardStats);
 
 export default router;

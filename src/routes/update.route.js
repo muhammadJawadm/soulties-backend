@@ -6,17 +6,17 @@ import {
   updateUpdate,
   deleteUpdate,
 } from "../controllers/update.controller.js";
-import { authenticate } from "../middlewares/auth.middlewares.js";
+import { authenticateUser, authenticateAdmin, ROLES } from "../middlewares/auth.middlewares.js";
 
 const router = express.Router();
 
-// Public
-router.get("/", getAllUpdates);
+// Signed-in users read their own horoscope updates
+router.get("/me", authenticateUser, getMyUpdates);
 
-// User protected
-router.get("/me", authenticate, getMyUpdates);
-router.post("/", authenticate, createUpdate);
-router.patch("/:id", authenticate, updateUpdate);
-router.delete("/:id", authenticate, deleteUpdate);
+// Content team manages horoscope content
+router.get("/", authenticateAdmin(ROLES.CONTENT), getAllUpdates);
+router.post("/", authenticateAdmin(ROLES.CONTENT), createUpdate);
+router.patch("/:id", authenticateAdmin(ROLES.CONTENT), updateUpdate);
+router.delete("/:id", authenticateAdmin(ROLES.CONTENT), deleteUpdate);
 
 export default router;

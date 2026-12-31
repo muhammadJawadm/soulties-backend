@@ -1,4 +1,6 @@
 import prisma from "../prisma/client.js";
+import { parsePagination, pageMeta } from "../utils/pagination.util.js";
+import { auditLog } from "../utils/audit.util.js";
 import {
   successResponse,
   errorResponse,
@@ -80,8 +82,9 @@ export const createBlog = async (req, res) => {
 /**
  * Get all blogs (public)
  */
-export const getAllBlogs = async (_req, res) => {
+export const getAllBlogs = async (req, res) => {
   try {
+    const pg = parsePagination(req.query);
     const blogs = await prisma.blog.findMany({
       select: {
         id: true,
@@ -94,15 +97,12 @@ export const getAllBlogs = async (_req, res) => {
         createdAt: true,
         updatedAt: true,
         publishedAt: true,
-        admin: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-          },
-        },
+        admin: { select: { id: true, fullName: true } },
       },
-      orderBy: { createdAt: "desc" },
+      where: { isPublished: true },
+      orderBy: { publishedAt: "desc" },
+      skip: pg.skip,
+      take: pg.take,
     });
 
     return successResponse(res, blogs, "Blogs fetched successfully");
@@ -119,8 +119,8 @@ export const getBlogBySlug = async (req, res) => {
   try {
     const { slug } = req.params;
 
-    const blog = await prisma.blog.findUnique({
-      where: { slug },
+    const blog = await prisma.blog.findFirst({
+      where: { slug, isPublished: true },
       select: {
         id: true,
         title: true,
@@ -132,13 +132,7 @@ export const getBlogBySlug = async (req, res) => {
         createdAt: true,
         updatedAt: true,
         publishedAt: true,
-        admin: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-          },
-        },
+        admin: { select: { id: true, fullName: true } },
       },
     });
 
@@ -162,6 +156,7 @@ export const deleteBlog = async (req, res) => {
     if (!existing) return notFoundResponse(res, "Blog not found");
 
     await prisma.blog.delete({ where: { id } });
+    auditLog(req, "BLOG_DELETED", existing.title);
 
     return successResponse(res, null, "Blog deleted successfully");
   } catch (err) {
@@ -181,5 +176,58 @@ export const deleteAllBlogs = async (_req, res) => {
   } catch (err) {
     console.error(err);
     return errorResponse(res, "Failed to delete blogs");
+  }
+};
+
+/**
+ * List ALL blogs including drafts (admin content team)
+ */
+export const getAllBlogsAdmin = async (req, res) => {
+  try {
+    const pg = parsePagination(req.query);
+    const [blogs, total] = await Promise.all([
+      prisma.blog.findMany({
+        orderBy: { createdAt: "desc" },
+        skip: pg.skip,
+        take: pg.take,
+        include: { admin: { select: { id: true, fullName: true } } },
+      }),
+      prisma.blog.count(),
+    ]);
+    return res.status(200).json({ success: true, message: "Blogs fetched successfully", data: blogs, meta: pageMeta(pg, total) });
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, "Failed to fetch blogs");
+  }
+};
+
+/**
+ * Update / publish / unpublish a blog (admin content team)
+ */
+export const updateBlog = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { title, content, image, tags, isPublished } = req.body || {};
+    const existing = await prisma.blog.findUnique({ where: { id } });
+    if (!existing) return notFoundResponse(res, "Blog not found");
+
+    const blog = await prisma.blog.update({
+      where: { id },
+      data: {
+        ...(title !== undefined && { title }),
+        ...(content !== undefined && { content }),
+        ...(image !== undefined && { image }),
+        ...(tags !== undefined && { tags: Array.isArray(tags) ? tags : [tags] }),
+        ...(isPublished !== undefined && {
+          isPublished: Boolean(isPublished),
+          publishedAt: isPublished ? existing.publishedAt ?? new Date() : null,
+        }),
+      },
+    });
+    auditLog(req, "BLOG_UPDATED", blog.title);
+    return successResponse(res, blog, "Blog updated successfully");
+  } catch (err) {
+    console.error(err);
+    return errorResponse(res, "Failed to update blog");
   }
 };
