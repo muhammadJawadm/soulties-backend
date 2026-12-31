@@ -111,11 +111,8 @@ export const validateEnv = (e = env) => {
 
 export const warnings = (e = env) => {
   const w = [];
-<<<<<<< HEAD
   if (!e.isProduction)
     w.push(`NODE_ENV is "${e.NODE_ENV}", not "production" — set NODE_ENV=production on a live server (stricter checks, no stack traces in errors)`);
-=======
->>>>>>> fdfce3c040c6df5060a34afe99fe339126e28e6e
   if (!e.OPENAI_API_KEY || e.OPENAI_API_KEY.length < 20)
     w.push("OPENAI_API_KEY looks missing/placeholder — AI text features will use fallbacks");
   if (!e.EMAIL_HOST || !e.EMAIL_USER) w.push("Email is not configured — verification emails cannot be sent");
